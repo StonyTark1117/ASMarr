@@ -321,6 +321,17 @@ class VideoTests(unittest.TestCase):
         self.assertGreater(row['retry_after'], 0)
         self.assertEqual(result['jobs'][0]['status'], 'failed')
 
+    def test_source_cooldown_defers_video_without_consuming_an_attempt(self):
+        v.add_candidate(self.db, 'recording', 'youtube', 'https://youtu.be/abcdefghijk')
+        with patch.object(v, 'download_video', side_effect=ValueError('youtube_paused_source')):
+            result = v.process_queue(self.db, self.cfg)
+        row = self.db.execute("SELECT state,attempts,retry_after,error FROM media_assets WHERE media_kind='Video'").fetchone()
+        self.assertEqual((row['state'], row['attempts'], row['retry_after'], row['error']),
+                         ('wanted', 0, 0, None))
+        self.assertEqual(result['status'], 'paused_source')
+        self.assertEqual(result['deferred'], 1)
+        self.assertEqual(result['jobs'][0]['status'], 'deferred')
+
     def test_private_download_and_below_minimum_duration_are_terminal(self):
         candidate = {'url':'https://youtu.be/abcdefghijk', 'provider':'youtube',
                      'provider_id':'abcdefghijk'}

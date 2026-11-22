@@ -91,11 +91,20 @@ def build(repository,publish,toolchain,output,commit,version):
     for name in package.get('dependencies',{}):node_notices(name)
     add('application/notices/dependencies.json',json.dumps(dependencies,sort_keys=True,indent=2).encode())
     pins=json.loads(git(repository,'show',commit+':packaging/toolchain.json'))
-    for path in sorted(toolchain.iterdir()):
-        if path.name not in ('yt-dlp','deno','yt-dlp-LICENSE.txt','deno-LICENSE.txt') or path.is_symlink() or not path.is_file():raise ValueError('Unexpected toolchain file')
+    expected_tools={'yt-dlp','deno','yt-dlp-LICENSE.txt','deno-LICENSE.txt'}
+    plugin=toolchain/'yt-dlp-plugins'/'bgutil'
+    expected_plugin={plugin/name for name in pins['bgutil-plugin']['files']}
+    actual={path for path in toolchain.rglob('*') if path.is_file()}
+    expected={toolchain/name for name in expected_tools}|expected_plugin
+    if actual != expected or any(path.is_symlink() for path in toolchain.rglob('*')):raise ValueError('Unexpected toolchain file')
+    for path in sorted(actual):
         data=path.read_bytes()
+        relative=path.relative_to(toolchain).as_posix()
         if path.name in ('yt-dlp','deno') and hashlib.sha256(data).hexdigest()!=pins[path.name]['binarySha256']:raise ValueError('Toolchain binary does not match pinned release')
-        add('application/toolchain/'+path.name,data,path.name in ('yt-dlp','deno'))
+        if path in expected_plugin:
+            member=path.relative_to(plugin).as_posix()
+            if hashlib.sha256(data).hexdigest()!=pins['bgutil-plugin']['files'][member]:raise ValueError('Plugin does not match pinned release')
+        add('application/toolchain/'+relative,data,path.name in ('yt-dlp','deno'))
     if not all('application/toolchain/'+name in files for name in ('yt-dlp','deno','yt-dlp-LICENSE.txt','deno-LICENSE.txt')):raise ValueError('Toolchain incomplete')
     fingerprint=hashlib.sha256()
     # Match release_integrity.artifact_hash's Path ordering, not string ordering:

@@ -2784,6 +2784,13 @@ function CommandList({ tick }: { tick: number }) {
     try { return JSON.stringify(typeof value === "string" ? JSON.parse(value) : value, null, 2); }
     catch { return "Command result is invalid; inspect protected diagnostics."; }
   };
+  const outcome = (value: unknown) => {
+    try {
+      const parsed = typeof value === "string" ? JSON.parse(value) : value;
+      return parsed && typeof parsed === "object" && typeof (parsed as Row).status === "string"
+        ? (parsed as Row).status as string : null;
+    } catch { return null; }
+  };
   return (
     <div>
       {rows.slice(0, 15).map((c) => (
@@ -2793,6 +2800,7 @@ function CommandList({ tick }: { tick: number }) {
             <small>{when(c.created)}</small>
           </div>
           <Badge value={c.state} />
+          {outcome(c.result) && outcome(c.result) !== "ok" && <Badge value={outcome(c.result)!} />}
           {(c.result || c.error) && (
             <details>
               <summary>Result</summary>

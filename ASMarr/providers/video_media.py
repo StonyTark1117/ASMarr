@@ -34,14 +34,6 @@ class VideoUnavailable(ValueError):
     """A permanent source condition that must not enter the retry loop."""
 
 
-TERMINAL_DOWNLOAD_MARKERS = (
-    'video unavailable', 'private video', 'has been removed',
-    'this video is not available', 'this video is unavailable',
-    'members-only', 'members only',
-    'age-restricted', 'age restricted', 'unsupported url',
-)
-
-
 def canonical_url(url):
     p = urlparse(url)
     host = (p.hostname or '').lower()
@@ -720,13 +712,13 @@ def download_video(db, cfg, key, candidate, audio_importer=None):
     work_root = Path(cfg.get('download_root', '/mnt/downloads/asmarr')).resolve()
     work_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='asmarr-video-', dir=work_root) as work:
-        metadata = subprocess.run(youtube_source.command(cfg) +
-                                  ['--dump-single-json','--skip-download',candidate['url']],
-                                  capture_output=True, text=True, timeout=120)
-        if metadata.returncode:
-            if any(marker in (metadata.stderr or '').casefold() for marker in TERMINAL_DOWNLOAD_MARKERS):
-                raise VideoUnavailable('video_source_unavailable')
-            raise ValueError('video_metadata_failed')
+        try:
+            metadata = youtube_source.run(['--dump-single-json','--skip-download',candidate['url']], cfg, 120)
+        except youtube_source.YouTubeError as error:
+            reason = str(error)
+            if reason == 'youtube_source_unavailable':
+                raise VideoUnavailable(reason) from None
+            raise ValueError(reason) from None
         try:
             info = json.loads(metadata.stdout)
         except (TypeError, ValueError):
@@ -745,16 +737,19 @@ def download_video(db, cfg, key, candidate, audio_importer=None):
         metadata_path = Path(work) / 'source.json'
         metadata_path.write_text(json.dumps(info)); metadata_path.chmod(0o600)
         output = Path(work) / 'video.%(ext)s'
-        command = youtube_source.command(cfg) + [
+        command = [
                    '--no-progress', '--no-simulate', '--socket-timeout', '20', '--retries', '2',
                    '--write-thumbnail', '--convert-thumbnails', 'jpg',
                    '-f', _format_selector(candidate.get('max_height')), '--print', 'after_move:filepath',
                    '-o', str(output), '--load-info-json', str(metadata_path)]
-        p = subprocess.run(command, capture_output=True, text=True, timeout=7200)
-        if p.returncode or not p.stdout.strip():
-            message = (p.stderr or '').casefold()
-            if any(marker in message for marker in TERMINAL_DOWNLOAD_MARKERS):
-                raise VideoUnavailable('video_source_unavailable')
+        try:
+            p = youtube_source.run(command, cfg, 7200)
+        except youtube_source.YouTubeError as error:
+            reason = str(error)
+            if reason == 'youtube_source_unavailable':
+                raise VideoUnavailable(reason) from None
+            raise ValueError(reason) from None
+        if not p.stdout.strip():
             raise ValueError('video_download_failed')
         downloaded = Path(p.stdout.strip().splitlines()[-1]).resolve()
         if not downloaded.is_relative_to(Path(work).resolve()) or downloaded.suffix.lower() not in VIDEO_EXTENSIONS:
@@ -785,6 +780,25 @@ def _process_transfer(db, cfg, row, candidate, audio_importer):
                        (reason, row['recording_key']))
         return {'key': row['recording_key'], 'status': 'unavailable',
                 'error': reason}
+    except ValueError as exc:
+        if str(exc) == 'youtube_paused_source':
+            # A source-wide block is not a failed attempt for every queued
+            # video. Restore the exact queue fields overwritten by preparation,
+            # leaving each item eligible for the recovery probe.
+            with db:
+                db.execute("""UPDATE media_assets SET state=?,error=?,retry_after=?
+                              WHERE recording_key=? AND media_kind='Video'""",
+                           (row['state'], row['error'], row['retry_after'],
+                            row['recording_key']))
+            return {'key': row['recording_key'], 'status': 'deferred',
+                    'error': 'youtube_paused_source'}
+        attempts = int(row['attempts']) + 1
+        retry = int(time.time()) + min(86400, 300 * 2 ** min(attempts, 8))
+        with db:
+            db.execute("""UPDATE media_assets SET state='failed',attempts=?,retry_after=?,error=?
+                        WHERE recording_key=? AND media_kind='Video'""",
+                       (attempts, retry, str(exc), row['recording_key']))
+        return {'key': row['recording_key'], 'status': 'failed', 'error': str(exc)}
     except Exception as exc:
         attempts = int(row['attempts']) + 1
         retry = int(time.time()) + min(86400, 300 * 2 ** min(attempts, 8))
@@ -856,8 +870,24 @@ def process_queue(db, cfg, audio_importer=None):
         # executor whenever concurrency is greater than one.
         results.extend(_process_transfer(db, cfg, row, candidate, audio_importer)
                        for row, candidate in prepared)
-    result = {'status': 'paused_low_space' if paused_free is not None else 'ok',
-              'jobs': results, 'concurrency': concurrency}
+    counts = {'successful': 0, 'failed': 0, 'unavailable': 0, 'deferred': 0}
+    for job in results:
+        status = job.get('status')
+        if status in {'imported', 'complete'}:
+            counts['successful'] += 1
+        elif status in counts:
+            counts[status] += 1
+    if paused_free is not None:
+        status = 'paused_low_space'
+    elif counts['deferred'] and not (counts['successful'] or counts['failed'] or counts['unavailable']):
+        status = 'paused_source'
+    elif counts['failed']:
+        status = 'failed' if not (counts['successful'] or counts['unavailable']) else 'degraded'
+    elif counts['unavailable']:
+        status = 'degraded'
+    else:
+        status = 'ok'
+    result = {'status': status, 'jobs': results, 'concurrency': concurrency, **counts}
     if paused_free is not None:
         result.update(available=paused_free, required=minimum)
     return result

@@ -90,6 +90,28 @@ cause without changing the VPN binding or bypassing policy in ASMarr. Previously
 created torrents keep their old file selection after a global rule changes.
 Resume the intended existing torrent rather than adding duplicate jobs.
 
+### YouTube video metadata fails with a bot check
+
+ASMarr needs YouTube to expose public video metadata before it can acquire a
+video. If YouTube responds with “Sign in to confirm you’re not a bot,” inspect
+the pinned yt-dlp release, bundled PO-token provider and source cooldown first.
+ASMarr uses anonymous access by default. It pauses YouTube after a bot check or
+request-rate response, then permits one recovery probe after the recorded
+cooldown. It does not repeat the blocked request for every queued video.
+
+Do not add a personal browser cookie jar as a routine repair. yt-dlp warns that
+using an account for downloads can result in a temporary or permanent account
+restriction; account cookies are reserved for content that truly requires an
+account, such as private, age-restricted or members-only videos. Cookie support
+is deliberately outside this repair.
+
+Video history is preserved when metadata retrieval fails. Check the video
+error for `youtube_bot_check`, `youtube_authentication_required`,
+`youtube_rate_limited`, `youtube_po_token_required` or `youtube_http_403` to
+distinguish a YouTube request block from an unavailable upload. ASMarr stores
+these short reason codes instead of yt-dlp output, which may contain signed URLs
+or credentials.
+
 ### Import succeeded but Plex is late
 
 Check the configured section/root mapping and media-server health. Run scoped
@@ -137,6 +159,16 @@ Before touching production, a real isolated candidate boot must prove its
 maintenance hold leaves synthetic queued work/checkpoints unchanged. During
 validation, the replacement worker remains held and exact queued rows, schedules,
 configuration, media and Plex state are checked.
+
+The YouTube repair uses this queued-work path with
+`--leave-maintenance-held`. While held, the upgrader accepts only the reviewed
+configuration delta from the legacy `/usr/local/bin` yt-dlp/Deno paths to
+`/opt/asmarr/toolchain`, `mweb`, and the loopback PO-token provider. It installs
+ASMarr's dedicated provider and dependency drop-in without replacing the
+host-specific service unit. It verifies the pinned tools as the `asmarr` user,
+packaged plugin discovery, and the provider `/ping` endpoint before any
+anonymous source canary. A failed held upgrade restores those managed files and
+the protected source configuration before restoring the application.
 
 Pre-release failures keep the service stopped with an explicit persistent startup
 review guard. Do not remove that guard, create its approval marker or retry an

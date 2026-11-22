@@ -1,9 +1,12 @@
 """Bounded polling and audio extraction for explicitly approved YouTube channels."""
 import datetime as dt
+import fcntl
 import json
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
+import time
 from categories import CATEGORIES
 
 TOPIC_PATTERN = (r'\b(?:asmr|hypno(?:sis|tic|tized|tised)?|trance|relax(?:ation|ing)?|'
@@ -15,25 +18,158 @@ class YouTubeError(ValueError):
     pass
 
 
+COOLDOWN_KEY = 'youtube_request_state'
+DEFAULT_MINIMUM_INTERVAL = 10
+
+
+def metadata_failure(stderr):
+    """Map yt-dlp diagnostics to safe, stable error codes; never retain stderr."""
+    message = (stderr or '').casefold()
+    if 'confirm you’re not a bot' in message or "confirm you're not a bot" in message:
+        return 'youtube_bot_check'
+    # This exact YouTube response is a request-rate limit, not an unavailable
+    # upload. Check it before the more general unavailable wording below.
+    if 'this content isn’t available, try again later' in message or \
+            "this content isn't available, try again later" in message:
+        return 'youtube_rate_limited'
+    if '429' in message or 'too many requests' in message or 'rate limit' in message:
+        return 'youtube_rate_limited'
+    if ('po token' in message or 'potoken' in message or 'proof of origin' in message) and \
+            any(marker in message for marker in ('required', 'missing', 'not provided', 'invalid')):
+        return 'youtube_po_token_required'
+    if 'http error 403' in message or 'http error 403: forbidden' in message:
+        return 'youtube_http_403'
+    if 'sign in' in message or 'login required' in message:
+        return 'youtube_authentication_required'
+    if any(marker in message for marker in ('video unavailable', 'private video',
+            'has been removed', 'this video is not available', 'this video is unavailable',
+            'members-only', 'members only', 'age-restricted', 'age restricted')):
+        return 'youtube_source_unavailable'
+    return 'youtube_metadata_failed'
+
+
+def _state_connection(cfg):
+    path = cfg.get('state_db')
+    if not path:
+        return None
+    try:
+        db = sqlite3.connect('file:' + str(path) + '?mode=rw', uri=True, timeout=30)
+        db.execute('PRAGMA busy_timeout=30000')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone() is None:
+            db.close()
+            return None
+        return db
+    except sqlite3.Error:
+        return None
+
+
+def _request_state(cfg):
+    db = _state_connection(cfg)
+    if db is None:
+        return None, {'blockedUntil': 0, 'failures': 0, 'lastAttempt': 0}
+    try:
+        row = db.execute('SELECT value FROM meta WHERE key=?', (COOLDOWN_KEY,)).fetchone()
+        value = json.loads(row[0]) if row else {}
+        if not isinstance(value, dict):
+            value = {}
+        return db, {'blockedUntil': int(value.get('blockedUntil') or 0),
+                    'failures': int(value.get('failures') or 0),
+                    'lastAttempt': int(value.get('lastAttempt') or 0),
+                    'reason': value.get('reason') if isinstance(value.get('reason'), str) else None}
+    except (sqlite3.Error, ValueError, TypeError):
+        db.close()
+        return None, {'blockedUntil': 0, 'failures': 0, 'lastAttempt': 0}
+
+
+def _save_request_state(db, state):
+    if db is None:
+        return
+    try:
+        db.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)',
+                   (COOLDOWN_KEY, json.dumps(state, sort_keys=True)))
+        db.commit()
+    finally:
+        db.close()
+
+
+def _lock_path(cfg):
+    configured = cfg.get('youtube_lock_file')
+    if configured:
+        return Path(configured)
+    state = cfg.get('state_db')
+    return Path(state).with_name('youtube.lock') if state else Path('/tmp/asmarr-youtube.lock')
+
+
+def run(args, cfg, timeout=120):
+    """Run one anonymous YouTube extraction with global pacing and cooldown.
+
+    The lock is intentionally held for the subprocess lifetime. yt-dlp makes
+    several player requests per operation; releasing it earlier would let the
+    video worker and audio worker defeat the shared request budget.
+    """
+    lock_path = _lock_path(cfg)
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock_path.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        db, state = _request_state(cfg)
+        now = int(time.time())
+        if state['blockedUntil'] > now:
+            if db is not None:
+                db.close()
+            raise YouTubeError('youtube_paused_source')
+        interval = max(DEFAULT_MINIMUM_INTERVAL, int(cfg.get('youtube_minimum_interval_seconds', DEFAULT_MINIMUM_INTERVAL)))
+        wait = state['lastAttempt'] + interval - now
+        if wait > 0:
+            time.sleep(wait)
+        state['lastAttempt'] = int(time.time())
+        _save_request_state(db, state)
+        try:
+            result = subprocess.run(command(cfg) + args, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise YouTubeError('youtube_' + type(error).__name__) from None
+        if result.returncode:
+            reason = metadata_failure(result.stderr)
+            if reason in {'youtube_bot_check', 'youtube_rate_limited'}:
+                db, state = _request_state(cfg)
+                state['failures'] = min(5, state['failures'] + 1)
+                state['reason'] = reason
+                state['blockedUntil'] = int(time.time()) + min(86400, 3600 * 2 ** (state['failures'] - 1))
+                _save_request_state(db, state)
+            raise YouTubeError(reason)
+        # A successful recovery probe is the only event that clears a cooldown
+        # streak. Informational PO-token warnings on success are ignored.
+        db, state = _request_state(cfg)
+        if state['failures']:
+            state.update(blockedUntil=0, failures=0, reason=None)
+            _save_request_state(db, state)
+        elif db is not None:
+            db.close()
+        return result
+
+
 def command(cfg):
-    return [cfg.get('youtube_binary', '/usr/local/bin/yt-dlp'),
-            '--ignore-config', '--no-cache-dir', '--no-playlist',
+    binary = cfg.get('youtube_binary', '/usr/local/bin/yt-dlp')
+    plugin_directory = str(Path(binary).parent / 'yt-dlp-plugins')
+    args = [binary,
+            '--ignore-config', '--no-plugin-dirs', '--plugin-dirs', plugin_directory,
+            '--no-cache-dir', '--no-playlist',
             '--js-runtimes', 'deno:' + cfg.get('youtube_deno', '/usr/local/bin/deno'),
             '--socket-timeout', '20', '--retries', '2', '--extractor-retries', '2']
+    player_client = cfg.get('youtube_player_client')
+    if player_client:
+        args.extend(['--extractor-args', 'youtube:player_client=' + player_client])
+    provider_url = cfg.get('youtube_pot_provider_base_url')
+    if provider_url:
+        args.extend(['--extractor-args',
+                     'youtubepot-bgutilhttp:base_url=' + str(provider_url)])
+    return args
 
 
 def run_json(args, cfg, timeout=120):
     try:
-        r = subprocess.run(command(cfg) + args, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise YouTubeError('youtube_' + type(e).__name__) from None
-    if r.returncode:
-        # Do not persist signed media URLs, cookies or arbitrary stderr in status.
-        message = r.stderr.lower()
-        reason = ('authentication_required' if 'sign in' in message else
-                  'rate_limited' if '429' in message else
-                  'unavailable' if 'unavailable' in message else 'extractor_failed')
-        raise YouTubeError('youtube_' + reason)
+        r = run(args, cfg, timeout)
+    except YouTubeError:
+        raise
     try:
         return json.loads(r.stdout)
     except ValueError:
@@ -106,17 +242,17 @@ def download(info, workdir, cfg):
     metadata_path = workdir / 'source.json'
     metadata_path.write_text(json.dumps(info))
     metadata_path.chmod(0o600)
-    args = command(cfg) + ['--quiet', '--no-progress', '--no-simulate',
+    args = ['--quiet', '--no-progress', '--no-simulate',
             '--load-info-json', str(metadata_path),
             '-f', 'bestaudio[ext=m4a]/bestaudio', '-x', '--audio-format', 'm4a',
             '--max-filesize', str(cfg.get('max_file_bytes', 2147483648)),
             '--fragment-retries', '2', '--abort-on-unavailable-fragments',
             '--print', 'after_move:filepath', '-o', str(workdir / 'audio.%(ext)s')]
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=900)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise YouTubeError('youtube_' + type(e).__name__) from None
-    if r.returncode or not r.stdout.strip():
+        r = run(args, cfg, 900)
+    except YouTubeError:
+        raise
+    if not r.stdout.strip():
         raise YouTubeError('youtube_download_failed')
     output = Path(r.stdout.strip().splitlines()[-1])
     if output.resolve() != (workdir / 'audio.m4a').resolve() or not output.is_file():

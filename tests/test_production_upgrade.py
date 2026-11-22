@@ -15,6 +15,90 @@ import production_upgrade as upgrade
 
 
 class ProductionUpgradeTests(unittest.TestCase):
+    def test_youtube_runtime_migration_only_accepts_legacy_paths(self):
+        with tempfile.TemporaryDirectory() as name:
+            config = Path(name) / 'sources.yaml'
+            original = ('youtube_binary: /usr/local/bin/yt-dlp\n'
+                        'youtube_deno: /usr/local/bin/deno\n'
+                        'youtube_enabled: true\n')
+            config.write_text(original)
+            written = []
+            def replace(path, content, mode, uid, gid):
+                written.append((Path(path), content, mode, uid, gid))
+                Path(path).write_bytes(content)
+            with patch.object(upgrade, '_atomic_owned_write', side_effect=replace):
+                migration = upgrade.migrate_youtube_runtime_config(config)
+                self.assertEqual(migration['changedKeys'], ['youtube_binary', 'youtube_deno',
+                                                            'youtube_player_client', 'youtube_pot_provider_base_url'])
+                self.assertIn(b'youtube_binary: /opt/asmarr/toolchain/yt-dlp', config.read_bytes())
+                self.assertIn(b'youtube_deno: /opt/asmarr/toolchain/deno', config.read_bytes())
+                self.assertIn(b'youtube_player_client: mweb', config.read_bytes())
+                self.assertIn(b'youtube_pot_provider_base_url: http://127.0.0.1:4417', config.read_bytes())
+                upgrade.rollback_youtube_runtime_config(migration)
+            self.assertEqual(config.read_text(), original)
+            self.assertEqual(len(written), 2)
+
+    def test_youtube_runtime_migration_rejects_unknown_existing_setting(self):
+        with tempfile.TemporaryDirectory() as name:
+            config = Path(name) / 'sources.yaml'
+            config.write_text('youtube_binary: /custom/yt-dlp\nyoutube_deno: /usr/local/bin/deno\n')
+            with self.assertRaisesRegex(ValueError, 'requires_operator_review'):
+                upgrade.migrate_youtube_runtime_config(config)
+
+    def test_reviewed_runtime_invariants_reject_unrelated_state_change(self):
+        before = {'sourceSettingsHash': 'before', 'protectedConfigHash': 'before', 'queueRows': 1}
+        with patch.object(upgrade, 'invariants', return_value={
+                'sourceSettingsHash': 'after', 'protectedConfigHash': 'after', 'queueRows': 1}):
+            self.assertEqual(upgrade.reviewed_runtime_invariants(before)['queueRows'], 1)
+        with patch.object(upgrade, 'invariants', return_value={
+                'sourceSettingsHash': 'after', 'protectedConfigHash': 'after', 'queueRows': 2}):
+            with self.assertRaisesRegex(ValueError, 'unexpected_state'):
+                upgrade.reviewed_runtime_invariants(before)
+
+    def test_dedicated_provider_unit_and_dropin_are_installed_only_when_absent(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            stage = root / 'stage'; (stage / 'packaging').mkdir(parents=True)
+            provider_text = b'[Service]\nExecStart=/usr/bin/docker run provider\n'
+            (stage / 'packaging/asmarr-bgutil-provider.service').write_bytes(provider_text)
+            (stage / 'packaging/asmarr-youtube-runtime.conf').write_text(upgrade.YOUTUBE_RUNTIME_DROPIN_CONTENT)
+            provider = root / 'units/asmarr-bgutil-provider.service'
+            dropin = root / 'units/asmarr.service.d/30-asmarr-youtube-runtime.conf'
+            def replace(path, content, mode, uid, gid):
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                Path(path).write_bytes(content)
+            with patch.multiple(upgrade, YOUTUBE_PROVIDER_UNIT=provider, YOUTUBE_RUNTIME_DROPIN=dropin), \
+                    patch.object(upgrade, '_atomic_owned_write', side_effect=replace), \
+                    patch.object(upgrade.subprocess, 'run'):
+                previous = upgrade.install_youtube_runtime_units(stage)
+                self.assertFalse(previous['provider']['exists'])
+                self.assertEqual(provider.read_bytes(), provider_text)
+                self.assertEqual(dropin.read_text(), upgrade.YOUTUBE_RUNTIME_DROPIN_CONTENT)
+                with self.assertRaisesRegex(ValueError, 'requires_operator_review'):
+                    upgrade.install_youtube_runtime_units(stage)
+
+    def test_runtime_validation_requires_pinned_tools_packaged_plugin_and_provider(self):
+        with tempfile.TemporaryDirectory() as name:
+            app = Path(name)
+            (app / 'packaging').mkdir()
+            (app / 'packaging/toolchain.json').write_text(json.dumps({
+                'yt-dlp': {'version': '2026.10.26'}, 'deno': {'version': '2.9.7'}}))
+            plugin = str(app / 'toolchain/yt-dlp-plugins/bgutil/yt_dlp_plugins')
+            commands = [Mock(returncode=0, stdout='2026.10.26\n', stderr=''),
+                        Mock(returncode=0, stdout='deno 2.9.7 (release, x86_64)\n', stderr=''),
+                        Mock(returncode=0, stdout='', stderr='[debug] Plugin directories: ' + plugin)]
+            with patch.multiple(upgrade, APPLICATION=app), \
+                    patch.object(upgrade.subprocess, 'run', side_effect=commands), \
+                    patch.object(upgrade.requests, 'get', return_value=Mock(status_code=200)):
+                upgrade.require_youtube_runtime(app)
+            commands[-1].stderr = ''
+            with patch.multiple(upgrade, APPLICATION=app), \
+                    patch.object(upgrade.subprocess, 'run', side_effect=commands), \
+                    patch.object(upgrade.requests, 'get', return_value=Mock(status_code=200)), \
+                    self.assertRaisesRegex(ValueError, 'plugin_unavailable'):
+                upgrade.require_youtube_runtime(app)
+
+
     def test_creator_audio_release_requires_expanded_installed_evidence(self):
         with tempfile.TemporaryDirectory() as name:
             app=Path(name)
@@ -351,10 +435,19 @@ class QueuedUpgradeTests(unittest.TestCase):
                  patch.object(upgrade.os,'geteuid',return_value=0),
                  patch.object(upgrade,'require_service_state'),patch.object(upgrade,'download_client_idle'),
                  patch.object(upgrade,'require_maintenance_status'),
+                 patch.object(upgrade,'require_youtube_runtime'),
                  patch.object(upgrade,'require_hold_configuration'),
                  patch.object(upgrade,'evidence',side_effect=evidence),
                  patch.object(upgrade,'write_owned_dropin',side_effect=write_dropin),
-                 patch.object(upgrade,'remove_owned_dropin',side_effect=lambda path,content:path.unlink())]
+                 patch.object(upgrade,'remove_owned_dropin',side_effect=lambda path,content:path.unlink()),
+                 patch.object(upgrade,'migrate_youtube_runtime_config',return_value={
+                     'beforeSha256':'a'*64,'afterSha256':'b'*64,
+                     'changedKeys':['youtube_binary','youtube_deno',
+                                    'youtube_player_client','youtube_pot_provider_base_url']}),
+                 patch.object(upgrade,'install_youtube_runtime_units',return_value={}),
+                 patch.object(upgrade,'reviewed_runtime_invariants',side_effect=lambda before: before),
+                 patch.object(upgrade,'rollback_youtube_runtime_units'),
+                 patch.object(upgrade,'rollback_youtube_runtime_config')]
         for context in patches:context.start();self.addCleanup(context.stop)
         self.service.side_effect=lambda action:self.order.append(action)
 

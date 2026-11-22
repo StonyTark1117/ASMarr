@@ -1,10 +1,10 @@
 {
   "yt-dlp": {
-    "version": "2026.08.19",
-    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp",
-    "sha256": "1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6",
-    "binarySha256": "1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6",
-    "licenseUrl": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.08.19/LICENSE"
+    "version": "2026.10.26",
+    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.10.26/yt-dlp",
+    "sha256": "e51e69e89489f199530f13d32a4342da3ddb2cf34842f364603a066db05afbf3",
+    "binarySha256": "e51e69e89489f199530f13d32a4342da3ddb2cf34842f364603a066db05afbf3",
+    "licenseUrl": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.10.26/LICENSE"
   },
   "deno": {
     "version": "2.9.7",
@@ -13,5 +13,16 @@
     "binarySha256": "ce6a052beb97c2b92de67077e3f3924ba7c9661ede0d8dc2f66a116a3c841f21",
     "member": "deno",
     "licenseUrl": "https://raw.githubusercontent.com/denoland/deno/v2.9.7/LICENSE.md"
+  },
+  "bgutil-plugin": {
+    "version": "2.0.2",
+    "url": "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/download/2.0.2/bgutil-ytdlp-pot-provider.zip",
+    "sha256": "a26b980bf6d8e8400d8f21445daa4d8381bf6183d20f0be309391f86b31e27ef",
+    "directory": "yt-dlp-plugins/bgutil",
+    "files": {
+      "yt_dlp_plugins/extractor/getpot_bgutil_script.py": "0cd438a31864a22d33d8eac15da6451268bb154914efc03786ea1a7f8df18ec6",
+      "yt_dlp_plugins/extractor/getpot_bgutil.py": "a40ef056ffdbbc98f8044bbc57b12c63f0370077f485b2793ea8c78837615a5d",
+      "yt_dlp_plugins/extractor/getpot_bgutil_http.py": "af05a9eeb7a96a132fe79083b7e5f292d3115432eb5f557bfb8373a13be09501"
+    }
   }
 }

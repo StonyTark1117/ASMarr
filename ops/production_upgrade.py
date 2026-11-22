@@ -38,6 +38,20 @@ OPS = Path(__file__).resolve().parent
 MAINTENANCE_DROPIN = Path('/run/systemd/system/asmarr.service.d/90-asmarr-upgrade-maintenance.conf')
 EMERGENCY_DROPINS = Path('/etc/systemd/system/asmarr.service.d')
 MAINTENANCE_CONTENT = '[Service]\nEnvironment=ASMARR_MAINTENANCE_HOLD=1\n'
+SYSTEMD_UNITS = Path('/etc/systemd/system')
+YOUTUBE_RUNTIME_DROPIN = SYSTEMD_UNITS / 'asmarr.service.d/30-asmarr-youtube-runtime.conf'
+YOUTUBE_PROVIDER_UNIT = SYSTEMD_UNITS / 'asmarr-bgutil-provider.service'
+YOUTUBE_RUNTIME_DROPIN_CONTENT = ('[Unit]\n'
+                                  'Requires=asmarr-bgutil-provider.service\n'
+                                  'After=asmarr-bgutil-provider.service\n')
+LEGACY_YOUTUBE_RUNTIME = {
+    'youtube_binary': ('/usr/local/bin/yt-dlp', '/opt/asmarr/toolchain/yt-dlp'),
+    'youtube_deno': ('/usr/local/bin/deno', '/opt/asmarr/toolchain/deno'),
+}
+YOUTUBE_RUNTIME_SETTINGS = {
+    'youtube_player_client': 'mweb',
+    'youtube_pot_provider_base_url': 'http://127.0.0.1:4417',
+}
 _video_digest_cache = None
 
 
@@ -126,6 +140,132 @@ def protected_json(path, value, mode=0o600):
     if mode == 0o640:
         owner = DB.stat(); os.chown(temporary, owner.st_uid, owner.st_gid)
     temporary.replace(path)
+
+
+def _regular_file_state(path, allow_missing=False):
+    """Return the exact state needed to restore one reviewed managed file."""
+    path = Path(path)
+    if not path.exists() and not path.is_symlink():
+        if allow_missing:
+            return {'path': str(path), 'exists': False}
+        raise ValueError('required_runtime_file_missing')
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('runtime_file_requires_operator_review')
+    info = path.stat()
+    return {'path': str(path), 'exists': True, 'content': path.read_bytes(),
+            'mode': info.st_mode & 0o7777, 'uid': info.st_uid, 'gid': info.st_gid}
+
+
+def _atomic_owned_write(path, content, mode=0o644, uid=0, gid=0):
+    """Atomically write a root-owned regular file without following links."""
+    path = Path(path)
+    parent = path.parent
+    parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    if parent.is_symlink() or parent.stat().st_uid != 0 or parent.stat().st_mode & 0o022:
+        raise ValueError('runtime_file_parent_requires_operator_review')
+    if path.exists() or path.is_symlink():
+        _regular_file_state(path)
+    descriptor, temporary_name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, 'wb') as output:
+            output.write(content)
+            output.flush(); os.fsync(output.fileno())
+        os.chmod(temporary, mode)
+        os.chown(temporary, uid, gid)
+        temporary.replace(path)
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try: os.fsync(directory)
+        finally: os.close(directory)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _yaml_scalar_line(text, key):
+    matches = list(re.finditer(r'(?m)^(?P<prefix>[ \t]*' + re.escape(key) +
+                              r':[ \t]*)(?P<value>[^#\r\n]*?)(?P<suffix>[ \t]*(?:#.*)?)$', text))
+    if len(matches) != 1:
+        raise ValueError('youtube_runtime_setting_requires_operator_review')
+    return matches[0]
+
+
+def migrate_youtube_runtime_config(path=CONFIG / 'sources.yaml'):
+    """Apply only the reviewed anonymous yt-dlp runtime configuration delta."""
+    state = _regular_file_state(path)
+    text = state['content'].decode('utf-8')
+    revised = text
+    for key, (old, new) in LEGACY_YOUTUBE_RUNTIME.items():
+        match = _yaml_scalar_line(revised, key)
+        if match.group('value').strip() != old:
+            raise ValueError('youtube_runtime_setting_requires_operator_review')
+        revised = revised[:match.start()] + match.group('prefix') + new + match.group('suffix') + revised[match.end():]
+    for key, expected in YOUTUBE_RUNTIME_SETTINGS.items():
+        matches = list(re.finditer(r'(?m)^[ \t]*' + re.escape(key) + r':[ \t]*(?P<value>[^#\r\n]*?)[ \t]*(?:#.*)?$', revised))
+        if len(matches) > 1:
+            raise ValueError('youtube_runtime_setting_requires_operator_review')
+        if matches:
+            if matches[0].group('value').strip() != expected:
+                raise ValueError('youtube_runtime_setting_requires_operator_review')
+        else:
+            revised += ('' if revised.endswith('\n') else '\n') + key + ': ' + expected + '\n'
+    updated = revised.encode('utf-8')
+    _atomic_owned_write(path, updated, state['mode'], state['uid'], state['gid'])
+    return {'state': state, 'updated': updated,
+            'beforeSha256': hashlib.sha256(state['content']).hexdigest(),
+            'afterSha256': hashlib.sha256(updated).hexdigest(),
+            'changedKeys': sorted((*LEGACY_YOUTUBE_RUNTIME, *YOUTUBE_RUNTIME_SETTINGS))}
+
+
+def rollback_youtube_runtime_config(migration):
+    state = migration['state']
+    current = _regular_file_state(state['path'])
+    if current['content'] != migration['updated']:
+        raise ValueError('youtube_runtime_config_changed_during_rollback')
+    _atomic_owned_write(state['path'], state['content'], state['mode'], state['uid'], state['gid'])
+
+
+def install_youtube_runtime_units(stage):
+    """Install only ASMarr's new provider unit and dependency drop-in."""
+    provider_source = Path(stage) / 'packaging/asmarr-bgutil-provider.service'
+    dropin_source = Path(stage) / 'packaging/asmarr-youtube-runtime.conf'
+    provider = _regular_file_state(provider_source)
+    dropin = _regular_file_state(dropin_source)
+    if dropin['content'] != YOUTUBE_RUNTIME_DROPIN_CONTENT.encode():
+        raise ValueError('youtube_runtime_dropin_release_mismatch')
+    previous = {'provider': _regular_file_state(YOUTUBE_PROVIDER_UNIT, allow_missing=True),
+                'dropin': _regular_file_state(YOUTUBE_RUNTIME_DROPIN, allow_missing=True)}
+    if any(prior['exists'] for prior in previous.values()):
+        raise ValueError('youtube_runtime_unit_requires_operator_review')
+    _atomic_owned_write(YOUTUBE_PROVIDER_UNIT, provider['content'], 0o644, 0, 0)
+    _atomic_owned_write(YOUTUBE_RUNTIME_DROPIN, dropin['content'], 0o644, 0, 0)
+    previous['provider']['expected'] = provider['content']
+    previous['dropin']['expected'] = dropin['content']
+    subprocess.run(['systemctl', 'daemon-reload'], check=True, timeout=30)
+    return previous
+
+
+def rollback_youtube_runtime_units(previous):
+    for prior in previous.values():
+        path = Path(prior['path'])
+        if prior['exists']:
+            _atomic_owned_write(path, prior['content'], prior['mode'], prior['uid'], prior['gid'])
+        elif path.exists() or path.is_symlink():
+            current = _regular_file_state(path)
+            if current['content'] != prior.get('expected'):
+                raise ValueError('youtube_runtime_unit_changed_during_rollback')
+            path.unlink()
+    subprocess.run(['systemctl', 'daemon-reload'], check=True, timeout=30)
+
+
+def reviewed_runtime_invariants(before):
+    """Permit precisely the source configuration hashes changed by this repair."""
+    after = invariants()
+    changed = {key for key in set(before) | set(after) if before.get(key) != after.get(key)}
+    allowed = {'sourceSettingsHash', 'protectedConfigHash'}
+    if not changed or not changed.issubset(allowed):
+        raise ValueError('unexpected_state_changed_during_youtube_runtime_migration')
+    return after
 
 
 def validate_baseline(snapshot, release, accepted, installed_hash, preserve_existing_video=False, preserve_queued_work=False):
@@ -284,6 +424,32 @@ def require_maintenance_status():
         raise ValueError('replacement_is_not_maintenance_held')
 
 
+def require_youtube_runtime(stage):
+    """Prove the held service can see the pinned anonymous runtime locally."""
+    pins = json.loads((Path(stage) / 'packaging/toolchain.json').read_text())
+    checks = ((APPLICATION / 'toolchain/yt-dlp', pins['yt-dlp']['version'], False),
+              (APPLICATION / 'toolchain/deno', pins['deno']['version'], True))
+    for executable, expected, deno in checks:
+        result = subprocess.run(['runuser', '-u', 'asmarr', '--', str(executable), '--version'],
+                                capture_output=True, text=True, timeout=30)
+        actual = result.stdout.strip()
+        valid = actual.startswith('deno ' + expected) if deno else actual == expected
+        if result.returncode or not valid:
+            raise ValueError('youtube_runtime_version_unavailable')
+    plugins = subprocess.run(['runuser', '-u', 'asmarr', '--',
+                              str(APPLICATION / 'toolchain/yt-dlp'), '--ignore-config',
+                              '--no-plugin-dirs', '--plugin-dirs',
+                              str(APPLICATION / 'toolchain/yt-dlp-plugins'),
+                              '--verbose', '--simulate', '--skip-download',
+                              'https://127.0.0.1:9/'], capture_output=True, text=True, timeout=30)
+    expected_plugin = str(APPLICATION / 'toolchain/yt-dlp-plugins/bgutil/yt_dlp_plugins')
+    if plugins.returncode or expected_plugin not in plugins.stderr:
+        raise ValueError('youtube_runtime_plugin_unavailable')
+    provider = requests.get('http://127.0.0.1:4417/ping', timeout=5)
+    if provider.status_code != 200:
+        raise ValueError('youtube_runtime_provider_unhealthy')
+
+
 def require_hold_configuration():
     result=subprocess.run(['systemctl','show','asmarr.service',
                            '--property=Environment,EnvironmentFiles,UnsetEnvironment'],
@@ -373,7 +539,7 @@ def prior_certification(path, release):
 
 
 def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, prior_upgrade,
-                             stamp, include_removal_tests):
+                             stamp, include_removal_tests, leave_maintenance_held=False):
     """Explicit maintenance path; every failed attempt remains stopped for review.
 
     The candidate must pass the synthetic boot probe BEFORE acquiring the live
@@ -399,6 +565,7 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
     guard=EMERGENCY_DROPINS/('99-asmarr-upgrade-review-'+stamp+'.conf')
     marker=backup/'operator-reviewed'
     moved=False; stopped=False;resume_attempted=False
+    runtime_config=None; runtime_units=None; expected=None
     try:
         # Once the lease is held no provider command can start during stop.
         system('stop');require_service_state('inactive');stopped=True
@@ -426,6 +593,15 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
         evidence('plex_invariants.py','capture','--baseline',baseline,'--include-video')
         write_owned_dropin(MAINTENANCE_DROPIN,MAINTENANCE_CONTENT)
         require_hold_configuration()
+        # The only protected configuration delta in this repair is the
+        # reviewed anonymous runtime transition. Do it while the worker is
+        # stopped, retain exact preimages in the backup, and reject any host
+        # which already has a competing dedicated provider/drop-in.
+        runtime_config=migrate_youtube_runtime_config()
+        runtime_units=install_youtube_runtime_units(stage)
+        expected=reviewed_runtime_invariants(before)
+        protected_json(backup/'youtube-runtime-migration.json',{
+            key:value for key,value in runtime_config.items() if key not in {'state','updated'}})
         APPLICATION.rename(backup/'application');moved=True
         stage.rename(APPLICATION)
         proposed.update(deployedAt=dt.datetime.now(dt.timezone.utc).isoformat(),mode='production',
@@ -435,7 +611,8 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
         protected_json(ACCEPTANCE/'deployed-release.json',proposed)
         protected_json(RUNTIME,{k:proposed[k] for k in ('sourceCommit','artifactSha256','deployedAt')},0o640)
         system('start');healthy();require_service_state('active');require_maintenance_status()
-        if invariants()!=before or artifact_hash(APPLICATION)!=proposed['artifactSha256']:
+        require_youtube_runtime(APPLICATION)
+        if invariants()!=expected or artifact_hash(APPLICATION)!=proposed['artifactSha256']:
             raise ValueError('held_replacement_changed_preserved_state')
         runtime=ACCEPTANCE/('runtime-queued-upgrade-'+stamp+'.json')
         extra=('--include-removal',) if include_removal_tests else ()
@@ -449,11 +626,22 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
         if json.loads(preservation.read_text()).get('passed') is not True:
             raise ValueError('plex_preservation_failed')
         require_maintenance_status();download_client_idle()
+        if leave_maintenance_held:
+            report=dict(proposed,ready=False,heldValidationPassed=True,resumeVerified=False,
+                        activationStatus='maintenance-held',schedulerRestored=False,
+                        existingVideoPreserved=True,queuedWorkPreserved=True,
+                        runtimeEvidence=str(runtime),plexPreservation=str(preservation),
+                        youtubeRuntimeMigration={key:value for key,value in runtime_config.items()
+                                                 if key not in {'state','updated'}},
+                        preservedBefore=before,preservedAfter=invariants())
+            report_path=ACCEPTANCE/('production-video-upgrade-'+stamp+'.json')
+            protected_json(report_path,report)
+            return report
         system('stop');require_service_state('inactive')
-        if invariants()!=before:raise ValueError('queued_work_or_checkpoint_changed_during_upgrade')
+        if invariants()!=expected:raise ValueError('queued_work_or_checkpoint_changed_during_upgrade')
         # Idempotent and guarded: no changed task schedule is silently overwritten.
         restore_tasks(tasks)
-        if invariants()!=before:raise ValueError('exact_schedule_not_preserved')
+        if invariants()!=expected:raise ValueError('exact_schedule_not_preserved')
         remove_owned_dropin(MAINTENANCE_DROPIN,MAINTENANCE_CONTENT)
         for unit,original in units.items():
             current=subprocess.run(['systemctl','cat',unit],check=True,capture_output=True).stdout
@@ -461,7 +649,7 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
         # Re-read every byte at the final commit point. Earlier intermediate
         # checks reuse digests only while size, mtime, ctime and inode match.
         clear_video_digest_cache()
-        if invariants()!=before or artifact_hash(APPLICATION)!=proposed['artifactSha256']:
+        if invariants()!=expected or artifact_hash(APPLICATION)!=proposed['artifactSha256']:
             raise ValueError('final_preservation_failed')
         report=dict(proposed,ready=False,heldValidationPassed=True,resumeVerified=False,
                     activationStatus='held-verified-ready-to-resume',
@@ -469,6 +657,8 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
                     schedulerRestored=True,existingVideoPreserved=True,queuedWorkPreserved=True,
                     removalRuntimeTests=include_removal_tests,originalAudioAcceptancePreserved=True,
                     runtimeEvidence=str(runtime),plexPreservation=str(preservation),
+                    youtubeRuntimeMigration={key:value for key,value in runtime_config.items()
+                                             if key not in {'state','updated'}},
                     preservedBefore=before,preservedAfter=invariants())
         report_path=ACCEPTANCE/('production-video-upgrade-'+stamp+'.json')
         protected_json(report_path,report)
@@ -502,6 +692,14 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
         lease_retained=False
         try:owner=retain_emergency_lease(owner);lease_retained=True
         except Exception as error:problems.append('provider-lease:'+type(error).__name__)
+        if stopped and runtime_units is not None:
+            try:
+                subprocess.run(['systemctl','stop','asmarr-bgutil-provider.service'],check=False,timeout=30)
+                rollback_youtube_runtime_units(runtime_units)
+            except Exception as error:problems.append('youtube-runtime-units-rollback:'+type(error).__name__)
+        if stopped and runtime_config is not None:
+            try:rollback_youtube_runtime_config(runtime_config)
+            except Exception as error:problems.append('youtube-runtime-config-rollback:'+type(error).__name__)
         if moved and stopped:
             try:
                 if APPLICATION.exists():APPLICATION.rename(backup/'failed-application')
@@ -518,9 +716,11 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
         raise
 
 
-def _deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None, preserve_existing_video=False, include_removal_tests=False, preserve_queued_work=False):
+def _deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None, preserve_existing_video=False, include_removal_tests=False, preserve_queued_work=False, leave_maintenance_held=False):
     if not re.fullmatch('[a-f0-9]{40}', commit) or not re.fullmatch('[a-f0-9]{64}', expected_hash):
         raise ValueError('full_release_identity_required')
+    if leave_maintenance_held and not preserve_queued_work:
+        raise ValueError('maintenance_hold_requires_queued_work_preservation')
     ci = requests.get(f'https://api.github.com/repos/StonyTark1117/ASMarr/actions/runs/{ci_run}', timeout=30)
     ci.raise_for_status(); ci = ci.json()
     if ci.get('head_sha') != commit or ci.get('status') != 'completed' or ci.get('conclusion') != 'success':
@@ -551,7 +751,7 @@ def _deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None
         raise ValueError('staged_release_hash_mismatch')
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     if preserve_queued_work:
-        return deploy_preserving_queued(stage,fixtures,proposed,ci,release,accepted,prior_upgrade,stamp,include_removal_tests)
+        return deploy_preserving_queued(stage,fixtures,proposed,ci,release,accepted,prior_upgrade,stamp,include_removal_tests,leave_maintenance_held)
     backup = BACKUPS / ('production-video-' + stamp)
     backup.mkdir(mode=0o700, parents=True)
     shutil.copytree(CONFIG, backup / 'config')
@@ -639,7 +839,7 @@ def _deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None
         raise
 
 
-def deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None, preserve_existing_video=False, include_removal_tests=False, preserve_queued_work=False):
+def deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None, preserve_existing_video=False, include_removal_tests=False, preserve_queued_work=False, leave_maintenance_held=False):
     global _video_digest_cache
     if _video_digest_cache is not None:
         raise RuntimeError('production_upgrade_already_running')
@@ -647,7 +847,7 @@ def deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None,
     try:
         return _deploy(payload, fixtures, commit, ci_run, expected_hash,
                        prior_upgrade, preserve_existing_video,
-                       include_removal_tests, preserve_queued_work)
+                       include_removal_tests, preserve_queued_work, leave_maintenance_held)
     finally:
         _video_digest_cache=None
 
@@ -664,6 +864,8 @@ if __name__ == '__main__':
     parser.add_argument('--include-removal-tests', action='store_true')
     parser.add_argument('--preserve-queued-work', action='store_true',
                         help='Require prior video proof; probe and hold replacement while preserving queued commands/checkpoints. Failures remain stopped for operator review.')
+    parser.add_argument('--leave-maintenance-held', action='store_true',
+                        help='Keep the verified replacement in maintenance mode for controlled source canaries.')
     args = parser.parse_args()
-    result = deploy(args.payload, args.fixtures, args.commit, args.ci_run, args.artifact_sha256, args.prior_upgrade_proof, args.preserve_existing_video, args.include_removal_tests, args.preserve_queued_work)
+    result = deploy(args.payload, args.fixtures, args.commit, args.ci_run, args.artifact_sha256, args.prior_upgrade_proof, args.preserve_existing_video, args.include_removal_tests, args.preserve_queued_work, args.leave_maintenance_held)
     print(json.dumps({k:result[k] for k in ('sourceCommit','artifactSha256','backup','scope','schedulerRestored')}))

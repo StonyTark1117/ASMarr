@@ -21,9 +21,25 @@ def prepare(manifest, output):
     if output.exists():raise ValueError('Use a new toolchain output directory')
     output.mkdir(mode=0o700,parents=True)
     for name, entry in manifest.items():
-        if name not in ('yt-dlp','deno'):raise ValueError('Unknown tool')
+        if name not in ('yt-dlp','deno','bgutil-plugin'):raise ValueError('Unknown tool')
         data=fetch(entry['url'])
         if hashlib.sha256(data).hexdigest()!=entry['sha256']:raise ValueError('Pinned tool checksum mismatch')
+        if name == 'bgutil-plugin':
+            directory = output / entry['directory']
+            directory.mkdir(mode=0o700, parents=True)
+            expected = entry.get('files', {})
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                files = {item.filename: item for item in archive.infolist() if not item.is_dir()}
+                if set(files) != set(expected):raise ValueError('Plugin archive contents mismatch')
+                for member, digest in expected.items():
+                    item = files[member]
+                    if item.file_size > 2 * 1024**2:raise ValueError('Plugin member size limit')
+                    value = archive.read(item)
+                    if hashlib.sha256(value).hexdigest() != digest:raise ValueError('Plugin member checksum mismatch')
+                    target = directory / member
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    target.write_bytes(value); target.chmod(0o644)
+            continue
         if entry.get('member'):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 info=archive.getinfo(entry['member'])

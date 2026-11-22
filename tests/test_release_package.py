@@ -27,6 +27,8 @@ class ReleasePackageTests(unittest.TestCase):
         for name in ('ops','packaging','frontend'):(self.repo/name).mkdir()
         (self.repo/'ops/admin_login.py').write_text('generated fixture helper')
         (self.repo/'packaging/asmarr.service').write_text('[Service]\n')
+        (self.repo/'packaging/asmarr-youtube-runtime.conf').write_text('[Unit]\n')
+        (self.repo/'packaging/asmarr-bgutil-provider.service').write_text('[Service]\n')
         (self.repo/'frontend/package.json').write_text('{"dependencies":{}}')
         self.tools=self.root/'tools';self.tools.mkdir()
         pins={}
@@ -34,6 +36,12 @@ class ReleasePackageTests(unittest.TestCase):
             data=('generated fixture '+name).encode();(self.tools/name).write_bytes(data)
             (self.tools/(name+'-LICENSE.txt')).write_text('fixture notice')
             pins[name]={'binarySha256':hashlib.sha256(data).hexdigest()}
+        plugin=self.tools/'yt-dlp-plugins/bgutil/yt_dlp_plugins/extractor';plugin.mkdir(parents=True)
+        plugin_files={}
+        for name in ('getpot_bgutil_script.py','getpot_bgutil.py','getpot_bgutil_http.py'):
+            data=('generated fixture '+name).encode();(plugin/name).write_bytes(data)
+            plugin_files['yt_dlp_plugins/extractor/'+name]=hashlib.sha256(data).hexdigest()
+        pins['bgutil-plugin']={'files':plugin_files}
         (self.repo/'packaging/toolchain.json').write_text(json.dumps(pins))
         subprocess.run(['git','init','-q',str(self.repo)],check=True)
         subprocess.run(['git','-C',str(self.repo),'add','.'],check=True)

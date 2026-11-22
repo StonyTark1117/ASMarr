@@ -1,0 +1,75 @@
+"""Focused tests for yt-dlp diagnostics, pacing and source-wide cooldowns."""
+import contextlib
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import youtube_source as y
+
+
+class YouTubeRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp.name) / 'state.db'
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            db.execute('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+        self.cfg = {'state_db': str(self.db_path),
+                    'youtube_lock_file': str(Path(self.temp.name) / 'youtube.lock'),
+                    'youtube_binary': '/usr/bin/false',
+                    'youtube_minimum_interval_seconds': 10}
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_error_precedence_matches_upstream_meaning(self):
+        self.assertEqual(y.metadata_failure("This content isn't available, try again later"),
+                         'youtube_rate_limited')
+        self.assertEqual(y.metadata_failure("Sign in to confirm you're not a bot"),
+                         'youtube_bot_check')
+        self.assertEqual(y.metadata_failure('ERROR: HTTP Error 403: Forbidden'),
+                         'youtube_http_403')
+        self.assertEqual(y.metadata_failure('ERROR: PO Token is required'),
+                         'youtube_po_token_required')
+        self.assertEqual(y.metadata_failure('WARNING: PO Token provider loaded'),
+                         'youtube_metadata_failed')
+
+    def test_command_uses_only_asmarr_packaged_plugin_directory(self):
+        command = y.command({'youtube_binary': '/opt/asmarr/toolchain/yt-dlp',
+                             'youtube_deno': '/opt/asmarr/toolchain/deno',
+                             'youtube_player_client': 'mweb',
+                             'youtube_pot_provider_base_url': 'http://127.0.0.1:4417'})
+        self.assertEqual(command[:5], ['/opt/asmarr/toolchain/yt-dlp', '--ignore-config',
+                                       '--no-plugin-dirs', '--plugin-dirs',
+                                       '/opt/asmarr/toolchain/yt-dlp-plugins'])
+        self.assertIn('youtube:player_client=mweb', command)
+        self.assertIn('youtubepot-bgutilhttp:base_url=http://127.0.0.1:4417', command)
+
+    @patch.object(y.subprocess, 'run')
+    def test_bot_check_starts_persistent_cooldown_without_repeating_requests(self, run):
+        run.return_value = Mock(returncode=1, stdout='',
+                                stderr="Sign in to confirm you're not a bot")
+        with self.assertRaisesRegex(y.YouTubeError, 'youtube_bot_check'):
+            y.run(['--dump-single-json', 'https://example.invalid/video'], self.cfg)
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            state = db.execute('SELECT value FROM meta WHERE key=?', (y.COOLDOWN_KEY,)).fetchone()[0]
+        self.assertIn('youtube_bot_check', state)
+        with self.assertRaisesRegex(y.YouTubeError, 'youtube_paused_source'):
+            y.run(['--dump-single-json', 'https://example.invalid/video'], self.cfg)
+        self.assertEqual(run.call_count, 1)
+
+    @patch.object(y.subprocess, 'run')
+    def test_successful_probe_clears_an_expired_cooldown(self, run):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            db.execute('INSERT INTO meta VALUES(?,?)',
+                       (y.COOLDOWN_KEY, '{"blockedUntil":0,"failures":2,"lastAttempt":0,"reason":"youtube_bot_check"}'))
+        run.return_value = Mock(returncode=0, stdout='{}', stderr='WARNING: PO Token provider loaded')
+        y.run(['--dump-single-json', 'https://example.invalid/video'], self.cfg)
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            state = db.execute('SELECT value FROM meta WHERE key=?', (y.COOLDOWN_KEY,)).fetchone()[0]
+        self.assertIn('"failures": 0', state)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

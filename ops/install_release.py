@@ -45,7 +45,7 @@ def unpack(package,expected,destination):
             if entry:
                 if entry.get('mode') not in (0o644,0o755) or entry.get('size')!=member.size or checksum(target)!=entry.get('sha256'):raise ValueError('Package file integrity failure')
                 target.chmod(entry['mode'])
-    for name in ('ASMarr','providers/bridge.py','ops/admin_login.py','toolchain/yt-dlp','toolchain/deno','packaging/asmarr.service'):
+    for name in ('ASMarr','providers/bridge.py','ops/admin_login.py','toolchain/yt-dlp','toolchain/deno','toolchain/yt-dlp-plugins/bgutil/yt_dlp_plugins/extractor/getpot_bgutil_http.py','packaging/asmarr.service','packaging/asmarr-bgutil-provider.service','packaging/asmarr-youtube-runtime.conf'):
         if not(destination/'application'/name).is_file():raise ValueError('Release is incomplete')
     if artifact_hash(destination/'application')!=manifest.get('artifactSha256'):raise ValueError('Release whole-tree fingerprint mismatch')
     return manifest
@@ -92,7 +92,7 @@ def install(package,sha,certificate,key,recipient,audio,video,host,ca=None,prefi
         manifest=unpack(package,sha,Path(scratch))
         if not apply:return {'verified':True,'installed':False,'version':manifest['version'],'sourceCommit':manifest['sourceCommit'],'next':'Use --apply as root only on an empty Debian12 host after reviewing the installation guide.'}
         subprocess.run(['apt-get','update'],check=True)
-        subprocess.run(['apt-get','install','-y','python3','python3-venv','python3-requests','python3-yaml','python3-mutagen','chromium','ffmpeg','openssl','acl','ca-certificates'],check=True)
+        subprocess.run(['apt-get','install','-y','python3','python3-venv','python3-requests','python3-yaml','python3-mutagen','chromium','ffmpeg','openssl','acl','ca-certificates','docker.io'],check=True)
         subprocess.run(['python3','-m','venv','--system-site-packages',str(runtime/'python')],check=True)
         subprocess.run([str(runtime/'python/bin/python3'),'-m','pip','install','--require-hashes','--only-binary=:all:',
                         '-r',str(Path(scratch)/'application/packaging/browser-runtime-linux-x64.txt')],check=True)
@@ -119,6 +119,9 @@ def install(package,sha,certificate,key,recipient,audio,video,host,ca=None,prefi
             subprocess.run(['setfacl','-m','u:asmarr:rwx,d:u:asmarr:rwx',str(folder)],check=True)
         template=(app/'packaging/asmarr.service').read_text().replace('@AUDIO_ROOT@',str(audio)).replace('@VIDEO_ROOT@',str(video))
         unit.parent.mkdir(parents=True,exist_ok=True);unit.write_text(template);unit.chmod(0o644)
+        provider_unit=unit.with_name('asmarr-bgutil-provider.service')
+        shutil.copyfile(app/'packaging/asmarr-bgutil-provider.service',provider_unit)
+        provider_unit.chmod(0o644)
         subprocess.run(['systemctl','daemon-reload'],check=True)
     return {'installed':True,'version':manifest['version'],'sourceCommit':manifest['sourceCommit'],
             'serviceStarted':False,'next':'Start asmarr held, retrieve the generated login, configure integrations/creators, then complete setup. See docs/install.md.'}

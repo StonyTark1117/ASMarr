@@ -84,7 +84,9 @@ def configuration(db):
         if plex.get('token'): secrets['plex_token'] = plex['token']
     cfg.update(video_root=setting(db, 'video.root', '/mnt/cephfs/media/asmr-video'),
                video_free_space_gib=float(setting(db, 'video.free_space_gib', '20')),
-               video_concurrency=int(setting(db, 'video.concurrency', '1')))
+               video_concurrency=int(setting(db, 'video.concurrency', '1')),
+               youtube_player_client='mweb',
+               youtube_pot_provider_base_url='http://127.0.0.1:4417')
     return cfg, secrets
 
 
