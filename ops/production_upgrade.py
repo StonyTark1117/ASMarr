@@ -494,6 +494,14 @@ def record_upgrade_failure(backup, report):
     print(json.dumps(report),file=sys.stderr)
 
 
+def diagnostic_failure_reason(error):
+    """Keep upgrade evidence useful without persisting command or network text."""
+    message = str(error)
+    if isinstance(error, ValueError) and re.fullmatch(r'[a-z0-9_]{1,160}', message):
+        return message
+    return 'unclassified_' + type(error).__name__.lower()
+
+
 def evidence(command, *arguments):
     subprocess.run([sys.executable, str(OPS / command), *map(str, arguments)], check=True)
 
@@ -565,15 +573,17 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
     guard=EMERGENCY_DROPINS/('99-asmarr-upgrade-review-'+stamp+'.conf')
     marker=backup/'operator-reviewed'
     moved=False; stopped=False;resume_attempted=False
+    phase='acquire-provider-hold'
     runtime_config=None; runtime_units=None; expected=None
     try:
         # Once the lease is held no provider command can start during stop.
-        system('stop');require_service_state('inactive');stopped=True
-        release_provider_hold(owner);owner=None
+        phase='stop-service';system('stop');require_service_state('inactive');stopped=True
+        phase='release-provider-hold';release_provider_hold(owner);owner=None
+        phase='validate-stopped-baseline'
         download_client_idle()
         before=invariants()
         validate_baseline(before,release,accepted,artifact_hash(APPLICATION),True,True)
-        backup.mkdir(mode=0o700,parents=True)
+        phase='capture-backup';backup.mkdir(mode=0o700,parents=True)
         shutil.copytree(CONFIG,backup/'config')
         shutil.copytree(ACCEPTANCE,backup/'acceptance')
         shutil.copy2(RUNTIME,backup/RUNTIME.name)
@@ -588,21 +598,24 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
             tasks=db.execute('SELECT name,enabled,next_run FROM tasks ORDER BY name').fetchall()
         protected_json(backup/'task-schedule.json',tasks)
         protected_json(backup/'preserved-before.json',before)
+        phase='validate-backup-baseline'
         if invariants()!=before:raise ValueError('stopped_baseline_changed_during_backup')
+        phase='capture-plex-baseline'
         baseline=ACCEPTANCE/('plex-before-queued-upgrade-'+stamp+'.json')
         evidence('plex_invariants.py','capture','--baseline',baseline,'--include-video')
-        write_owned_dropin(MAINTENANCE_DROPIN,MAINTENANCE_CONTENT)
-        require_hold_configuration()
+        phase='install-maintenance-hold';write_owned_dropin(MAINTENANCE_DROPIN,MAINTENANCE_CONTENT)
+        phase='validate-maintenance-hold';require_hold_configuration()
         # The only protected configuration delta in this repair is the
         # reviewed anonymous runtime transition. Do it while the worker is
         # stopped, retain exact preimages in the backup, and reject any host
         # which already has a competing dedicated provider/drop-in.
-        runtime_config=migrate_youtube_runtime_config()
-        runtime_units=install_youtube_runtime_units(stage)
-        expected=reviewed_runtime_invariants(before)
+        phase='migrate-youtube-runtime-config';runtime_config=migrate_youtube_runtime_config()
+        phase='install-youtube-runtime-units';runtime_units=install_youtube_runtime_units(stage)
+        phase='validate-youtube-runtime-migration';expected=reviewed_runtime_invariants(before)
+        phase='record-youtube-runtime-migration'
         protected_json(backup/'youtube-runtime-migration.json',{
             key:value for key,value in runtime_config.items() if key not in {'state','updated'}})
-        APPLICATION.rename(backup/'application');moved=True
+        phase='replace-application';APPLICATION.rename(backup/'application');moved=True
         stage.rename(APPLICATION)
         proposed.update(deployedAt=dt.datetime.now(dt.timezone.utc).isoformat(),mode='production',
                         ciRun=ci['html_url'],backup=str(backup),priorRelease=release['sourceCommit'],
@@ -610,19 +623,19 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
                         acceptanceScope='upgrade pending; original audio acceptance is historical')
         protected_json(ACCEPTANCE/'deployed-release.json',proposed)
         protected_json(RUNTIME,{k:proposed[k] for k in ('sourceCommit','artifactSha256','deployedAt')},0o640)
-        system('start');healthy();require_service_state('active');require_maintenance_status()
-        require_youtube_runtime(APPLICATION)
+        phase='start-held-replacement';system('start');healthy();require_service_state('active');require_maintenance_status()
+        phase='validate-youtube-runtime';require_youtube_runtime(APPLICATION)
         if invariants()!=expected or artifact_hash(APPLICATION)!=proposed['artifactSha256']:
             raise ValueError('held_replacement_changed_preserved_state')
         runtime=ACCEPTANCE/('runtime-queued-upgrade-'+stamp+'.json')
         extra=('--include-removal',) if include_removal_tests else ()
-        evidence('runtime_fixtures.py','verify','--fixtures',fixtures,'--include-video',*extra,'--output',runtime)
+        phase='run-runtime-fixtures';evidence('runtime_fixtures.py','verify','--fixtures',fixtures,'--include-video',*extra,'--output',runtime)
         runtime_proof=json.loads(runtime.read_text())
         require_creator_audio_evidence(APPLICATION,runtime_proof)
         if runtime_proof.get('passed') is not True:
             raise ValueError('installed_runtime_fixtures_failed')
         preservation=ACCEPTANCE/('plex-queued-upgrade-'+stamp+'.json')
-        evidence('plex_invariants.py','compare','--baseline',baseline,'--output',preservation,'--include-video')
+        phase='validate-plex-preservation';evidence('plex_invariants.py','compare','--baseline',baseline,'--output',preservation,'--include-video')
         if json.loads(preservation.read_text()).get('passed') is not True:
             raise ValueError('plex_preservation_failed')
         require_maintenance_status();download_client_idle()
@@ -677,7 +690,8 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
         emergency_guard(guard,marker,problems)
         if resume_attempted:
             # The persistent guard prevents a later restart, not current work.
-            record_upgrade_failure(backup,dict(errorClass=type(failure).__name__,ready=False,
+            record_upgrade_failure(backup,dict(errorClass=type(failure).__name__,failurePhase=phase,
+                failureReason=diagnostic_failure_reason(failure),ready=False,
                 heldValidationPassed=True,resumeVerified=False,resumeUnverified=True,
                 activationStatus='resume-unverified',requiresOperatorReview=True,
                 runningWorkNotInterrupted=True,installedNewApplicationRetained=True,
@@ -708,7 +722,8 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
                 shutil.copy2(backup/RUNTIME.name,RUNTIME)
             except Exception as error:problems.append('application-rollback:'+type(error).__name__)
         # No DB restore, schedule rewrite, media operation, or automatic restart.
-        record_upgrade_failure(backup,dict(errorClass=type(failure).__name__,
+        record_upgrade_failure(backup,dict(errorClass=type(failure).__name__,failurePhase=phase,
+                       failureReason=diagnostic_failure_reason(failure),
                        serviceStopped=stopped,requiresOperatorReview=True,providerLeaseOwner=owner,
                        providerLeaseRetained=lease_retained,
                        startupGuard=str(guard),absentReviewMarker=str(marker),recoveryErrors=problems,
