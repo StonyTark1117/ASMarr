@@ -51,6 +51,10 @@ def metadata_failure(stderr):
         return 'youtube_network_error'
     if any(s in message for s in ('javascript runtime', 'js runtime', 'deno not found', 'unable to solve', 'challenge solving failed')):
         return 'youtube_challenge_runtime_failed'
+    if (any(s in message for s in ('no video formats found', 'requested format is not available'))
+            and any(s in (stderr or '').casefold() for s in
+                    ('n challenge solving failed', 'signature solving failed'))):
+        return 'youtube_challenge_runtime_failed'
     if any(s in message for s in ('no video formats found', 'requested format is not available', 'no supported javascript runtime')):
         return 'youtube_formats_unavailable'
     if 'sign in' in message or 'login required' in message:

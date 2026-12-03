@@ -41,6 +41,10 @@ class YouTubeRuntimeTests(unittest.TestCase):
                          'youtube_http_403')
         self.assertEqual(y.metadata_failure('ERROR: JavaScript runtime not found'),
                          'youtube_challenge_runtime_failed')
+        self.assertEqual(y.metadata_failure('WARNING: n challenge solving failed: Some formats may be missing\nERROR: Requested format is not available'),
+                         'youtube_challenge_runtime_failed')
+        self.assertEqual(y.metadata_failure('WARNING: n challenge solving failed\nERROR: HTTP Error 403: Forbidden'),
+                         'youtube_http_403')
 
     def test_command_uses_only_asmarr_packaged_plugin_directory(self):
         command = y.command({'youtube_binary': '/opt/asmarr/toolchain/yt-dlp',
@@ -77,6 +81,17 @@ class YouTubeRuntimeTests(unittest.TestCase):
     def test_unknown_metadata_failure_pauses_the_backlog(self, run):
         run.return_value = Mock(returncode=1, stdout='', stderr='unrecognized failure')
         with self.assertRaisesRegex(y.YouTubeError, 'youtube_metadata_failed'):
+            y.run(['--dump-single-json', 'https://example.invalid'], self.cfg)
+        with self.assertRaisesRegex(y.YouTubeError, 'youtube_paused_source'):
+            y.run(['--dump-single-json', 'https://example.invalid'], self.cfg)
+        self.assertEqual(run.call_count, 1)
+
+    @patch.object(y.subprocess, 'run')
+    def test_failed_challenge_with_missing_formats_pauses_the_backlog(self, run):
+        run.return_value = Mock(returncode=1, stdout='', stderr=(
+            'WARNING: n challenge solving failed: Some formats may be missing\n'
+            'ERROR: Requested format is not available'))
+        with self.assertRaisesRegex(y.YouTubeError, 'youtube_challenge_runtime_failed'):
             y.run(['--dump-single-json', 'https://example.invalid'], self.cfg)
         with self.assertRaisesRegex(y.YouTubeError, 'youtube_paused_source'):
             y.run(['--dump-single-json', 'https://example.invalid'], self.cfg)
