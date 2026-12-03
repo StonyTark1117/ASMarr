@@ -297,7 +297,7 @@ def download(info, workdir, cfg):
     metadata_path.chmod(0o600)
     args = ['--quiet', '--no-progress', '--no-simulate',
             '--load-info-json', str(metadata_path),
-            '-f', 'bestaudio[ext=m4a]/bestaudio', '-x', '--audio-format', 'm4a',
+            '-f', 'bestaudio[ext=m4a]/bestaudio/best[acodec!=none]', '-x', '--audio-format', 'm4a',
             '--max-filesize', str(cfg.get('max_file_bytes', 2147483648)),
             '--fragment-retries', '2', '--abort-on-unavailable-fragments',
             '--print', 'after_move:filepath', '-o', str(workdir / 'audio.%(ext)s')]
