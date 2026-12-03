@@ -1212,6 +1212,10 @@ def process_queue(db,cfg):
     now=int(time.time())
     rows=db.execute("SELECT a.* FROM assets a JOIN creators c ON c.name=a.creator WHERE c.monitored=1 AND a.state IN ('pending','failed') AND a.retry_after<=? AND NOT EXISTS(SELECT 1 FROM queue q WHERE q.recording_key=a.key AND q.media_kind='Audio' AND q.state NOT IN ('failed','removed')) AND NOT EXISTS(SELECT 1 FROM blocklist b WHERE b.recording_key=a.key AND b.download_id IS NULL) ORDER BY CASE a.state WHEN 'pending' THEN 0 ELSE 1 END, COALESCE(a.published,0) DESC",(now,)).fetchall()
     rows=_fair_creator_batch(db,rows,cfg.get('max_downloads_per_run',25),'audio_queue_last_creator')
+    # Fair-rotation state is written on this connection; release its writer
+    # lock before the YouTube governor writes through its own connection.
+    db.commit()
+    deferred=[]
     for row in rows:
         rules=profile(db,row)
         if not json.loads(row['targets'] or '[]') or row['attempts']>=rules.get('directRetries',3):
@@ -1236,10 +1240,20 @@ def process_queue(db,cfg):
             continue
         try:saved.append(acquire(db,cfg,row['key']))
         except Exception as e:
+            if isinstance(e, (core.SourceError, core.youtube.YouTubeError)) and str(e)=='youtube_paused_source':
+                deferred.append({'key':row['key'],'error':'youtube_paused_source'})
+                continue
             attempts=row['attempts']+1;reason=str(e) if isinstance(e,(core.SourceError,core.MediaError,ValueError)) else type(e).__name__
             with db:db.execute("UPDATE assets SET state='failed',attempts=?,retry_after=?,error=? WHERE key=?",(attempts,now+min(86400,300*2**min(attempts,8)),reason,row['key']))
             event(db,'direct-failure',row['key'],{'attempt':attempts,'error':reason});failed.append({'key':row['key'],'error':reason})
-    return {'saved':saved,'failed':failed,'fallback':fallback,'downloads':monitor_downloads(db,cfg)}
+    downloads=monitor_downloads(db,cfg)
+    if failed:
+        status='degraded' if saved or fallback else 'failed'
+    elif deferred:
+        status='degraded' if saved or fallback else 'paused_source'
+    else:
+        status='ok'
+    return {'status':status,'saved':saved,'failed':failed,'deferred':deferred,'fallback':fallback,'downloads':downloads}
 
 
 def dispatch(operation,args):

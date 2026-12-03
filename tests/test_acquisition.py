@@ -190,6 +190,19 @@ class AcquisitionTests(unittest.TestCase):
         row=self.db.execute('SELECT attempts,retry_after,state FROM assets').fetchone()
         self.assertEqual(row['attempts'],1);self.assertEqual(row['state'],'failed');self.assertGreater(row['retry_after'],0)
 
+    def test_audio_source_pause_preserves_retry_fields_and_releases_rotation_lock(self):
+        self.db.execute("UPDATE assets SET state='failed',attempts=1,retry_after=0,error='previous'")
+        before=tuple(self.db.execute('SELECT state,attempts,retry_after,error FROM assets WHERE key=?',(self.key,)).fetchone())
+        def paused(db, cfg, key):
+            self.assertFalse(db.in_transaction)
+            raise s.SourceError('youtube_paused_source')
+        with patch.object(b,'acquire',side_effect=paused), patch.object(b,'monitor_downloads',return_value={'status':'idle'}):
+            result=b.process_queue(self.db,self.cfg)
+        self.assertEqual(result['failed'],[])
+        self.assertEqual(result['status'],'paused_source')
+        self.assertEqual(result['deferred'],[{'key':self.key,'error':'youtube_paused_source'}])
+        self.assertEqual(before,tuple(self.db.execute('SELECT state,attempts,retry_after,error FROM assets WHERE key=?',(self.key,)).fetchone()))
+
     def test_audio_queue_rotates_creators_before_repeating_a_prolific_creator(self):
         extras=[('Other A','https://soundgasm.net/u/OtherA/one',900),
                 ('Other B','https://soundgasm.net/u/OtherB/one',800),

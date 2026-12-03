@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import scraper as s
 import test_legacy_parsers as fixtures
@@ -51,6 +51,24 @@ class YouTubeTests(unittest.TestCase):
             report = s.discover(self.db, cfg, {}, None, ['youtube'])[0]
         self.assertEqual(report['status'], 'unavailable')
         self.assertIsNone(s.meta_get(self.db, 'youtube_seen:' + CHANNEL['channel_id']))
+
+    def test_discovery_releases_pending_writer_before_each_youtube_channel(self):
+        second = {'channel_id': 'UC' + 'b' * 22, 'creator': 'Another Creator'}
+        cfg = dict(self.config(), youtube_channels=[CHANNEL, second])
+        s.meta_set(self.db, 'previous_source_checkpoint', {'saved': True})
+        calls=[]
+        def listing(channel, config, *args):
+            self.assertFalse(self.db.in_transaction)
+            calls.append(channel['channel_id'])
+            y.run(['--dump-single-json', 'https://example.invalid'],
+                  dict(config, state_db=str(self.root/'state.db'),
+                       youtube_lock_file=str(self.root/'youtube.lock')))
+            return self.entries(1)
+        with patch.object(y, 'listing', side_effect=listing), \
+             patch.object(y.subprocess, 'run', return_value=Mock(returncode=0, stdout='{}', stderr='')), \
+             patch.object(y.time, 'sleep'):
+            s.discover(self.db, cfg, {}, None, ['youtube'])
+        self.assertEqual(calls, [CHANNEL['channel_id'], second['channel_id']])
 
     def test_early_access_is_rechecked_when_it_becomes_public(self):
         cfg = self.config()

@@ -570,6 +570,10 @@ def discover(db, cfg, secrets, http, selected, inspect=False):
                     rules['_explicit_follow'] = True
                 checkpoint_key = 'youtube_seen:' + channel['channel_id']
                 previous = meta_get(db, checkpoint_key)
+                # The request governor persists state through a separate SQLite
+                # connection. Commit prior source/channel work before calling
+                # it so this connection cannot hold the writer lock itself.
+                db.commit()
                 entries = youtube.listing(channel, cfg)
                 stats['pages'] += 1
                 seen = set(previous or [])

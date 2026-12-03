@@ -35,6 +35,12 @@ class YouTubeRuntimeTests(unittest.TestCase):
                          'youtube_po_token_required')
         self.assertEqual(y.metadata_failure('WARNING: PO Token provider loaded'),
                          'youtube_metadata_failed')
+        self.assertEqual(y.metadata_failure('WARNING: JavaScript runtime is available\nERROR: unexpected failure'),
+                         'youtube_metadata_failed')
+        self.assertEqual(y.metadata_failure('WARNING: JavaScript runtime missing\nERROR: HTTP Error 403: Forbidden'),
+                         'youtube_http_403')
+        self.assertEqual(y.metadata_failure('ERROR: JavaScript runtime not found'),
+                         'youtube_challenge_runtime_failed')
 
     def test_command_uses_only_asmarr_packaged_plugin_directory(self):
         command = y.command({'youtube_binary': '/opt/asmarr/toolchain/yt-dlp',

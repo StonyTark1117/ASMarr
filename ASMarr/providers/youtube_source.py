@@ -25,7 +25,10 @@ DEFAULT_MINIMUM_INTERVAL = 10
 
 def metadata_failure(stderr):
     """Map yt-dlp diagnostics to safe, stable error codes; never retain stderr."""
-    message = (stderr or '').casefold()
+    # Warnings often describe fallback attempts even when the terminal error
+    # has a different cause. Never promote them into the failure reason.
+    message = '\n'.join(line for line in (stderr or '').splitlines()
+                        if not line.lstrip().casefold().startswith(('warning:', '[debug]', 'debug:'))).casefold()
     if 'confirm you’re not a bot' in message or "confirm you're not a bot" in message:
         return 'youtube_bot_check'
     # This exact YouTube response is a request-rate limit, not an unavailable
