@@ -103,7 +103,10 @@ class ProductionUpgradeTests(unittest.TestCase):
             plugin = str(app / 'toolchain/yt-dlp-plugins/bgutil/yt_dlp_plugins')
             commands = [Mock(returncode=0, stdout='2026.10.26\n', stderr=''),
                         Mock(returncode=0, stdout='deno 2.9.7 (release, x86_64)\n', stderr=''),
-                        Mock(returncode=0, stdout='', stderr='[debug] Plugin directories: ' + plugin)]
+                        # The runtime probe deliberately uses a closed loopback
+                        # URL, so discovery succeeds before the expected
+                        # connection failure.
+                        Mock(returncode=1, stdout='', stderr='[debug] Plugin directories: ' + plugin)]
             with patch.multiple(upgrade, APPLICATION=app), \
                     patch.object(upgrade.subprocess, 'run', side_effect=commands), \
                     patch.object(upgrade.requests, 'get', return_value=Mock(status_code=200)):

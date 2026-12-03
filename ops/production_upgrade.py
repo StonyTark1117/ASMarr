@@ -458,7 +458,10 @@ def require_youtube_runtime(stage):
                               '--verbose', '--simulate', '--skip-download',
                               'https://127.0.0.1:9/'], capture_output=True, text=True, timeout=30)
     expected_plugin = str(APPLICATION / 'toolchain/yt-dlp-plugins/bgutil/yt_dlp_plugins')
-    if plugins.returncode or expected_plugin not in plugins.stderr:
+    # The probe intentionally targets an unavailable loopback endpoint. Its
+    # connection failure is expected after yt-dlp has loaded plugins; the
+    # discovery line is the proof this gate needs.
+    if expected_plugin not in plugins.stderr:
         raise ValueError('youtube_runtime_plugin_unavailable')
     provider = requests.get('http://127.0.0.1:4417/ping', timeout=5)
     if provider.status_code != 200:
