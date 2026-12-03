@@ -112,6 +112,12 @@ distinguish a YouTube request block from an unavailable upload. ASMarr stores
 these short reason codes instead of yt-dlp output, which may contain signed URLs
 or credentials.
 
+The `youtube_last_diagnostic` entry in the state database records the latest
+failed operation's stage, reason, exit code, selected client and timestamp.
+Network, challenge-runtime, upstream-server and format failures have separate
+codes when their known diagnostic text is recognized. An unrecognized error
+still remains generic; the entry does not include stderr or URLs.
+
 ### Import succeeded but Plex is late
 
 Check the configured section/root mapping and media-server health. Run scoped

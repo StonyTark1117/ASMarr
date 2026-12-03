@@ -19,6 +19,7 @@ class YouTubeError(ValueError):
 
 
 COOLDOWN_KEY = 'youtube_request_state'
+DIAGNOSTIC_KEY = 'youtube_last_diagnostic'
 DEFAULT_MINIMUM_INTERVAL = 10
 
 
@@ -39,6 +40,16 @@ def metadata_failure(stderr):
         return 'youtube_po_token_required'
     if 'http error 403' in message or 'http error 403: forbidden' in message:
         return 'youtube_http_403'
+    if 'http error 404' in message:
+        return 'youtube_http_404'
+    if 'http error 5' in message:
+        return 'youtube_upstream_server_error'
+    if any(s in message for s in ('timed out', 'timeout', 'connection refused', 'network is unreachable', 'name or service not known', 'temporary failure in name resolution')):
+        return 'youtube_network_error'
+    if any(s in message for s in ('javascript runtime', 'js runtime', 'deno not found', 'unable to solve', 'challenge solving failed')):
+        return 'youtube_challenge_runtime_failed'
+    if any(s in message for s in ('no video formats found', 'requested format is not available', 'no supported javascript runtime')):
+        return 'youtube_formats_unavailable'
     if 'sign in' in message or 'login required' in message:
         return 'youtube_authentication_required'
     if any(marker in message for marker in ('video unavailable', 'private video',
@@ -66,7 +77,7 @@ def _state_connection(cfg):
 def _request_state(cfg):
     db = _state_connection(cfg)
     if db is None:
-        return None, {'blockedUntil': 0, 'failures': 0, 'lastAttempt': 0}
+        raise YouTubeError('youtube_request_state_unavailable')
     try:
         row = db.execute('SELECT value FROM meta WHERE key=?', (COOLDOWN_KEY,)).fetchone()
         value = json.loads(row[0]) if row else {}
@@ -78,7 +89,7 @@ def _request_state(cfg):
                     'reason': value.get('reason') if isinstance(value.get('reason'), str) else None}
     except (sqlite3.Error, ValueError, TypeError):
         db.close()
-        return None, {'blockedUntil': 0, 'failures': 0, 'lastAttempt': 0}
+        raise YouTubeError('youtube_request_state_unavailable') from None
 
 
 def _save_request_state(db, state):
@@ -90,6 +101,33 @@ def _save_request_state(db, state):
         db.commit()
     finally:
         db.close()
+
+
+def _record_diagnostic(cfg, args, reason, exit_code):
+    """Store fixed fields only; never persist arbitrary subprocess output."""
+    db = _state_connection(cfg)
+    if db is None:
+        return
+    stage = 'transfer' if '--load-info-json' in args else ('listing' if '--flat-playlist' in args else 'metadata')
+    client = cfg.get('youtube_player_client')
+    if client not in {'mweb', 'web', 'android', 'ios', 'tv'}:
+        client = None
+    record = {'stage': stage, 'reason': reason, 'exitCode': exit_code,
+              'client': client, 'timestamp': int(time.time())}
+    try:
+        db.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)',
+                   (DIAGNOSTIC_KEY, json.dumps(record, sort_keys=True)))
+        db.commit()
+    finally:
+        db.close()
+
+
+def _pause_source(cfg, reason):
+    db, state = _request_state(cfg)
+    state['failures'] = min(5, state['failures'] + 1)
+    state['reason'] = reason
+    state['blockedUntil'] = int(time.time()) + min(86400, 3600 * 2 ** (state['failures'] - 1))
+    _save_request_state(db, state)
 
 
 def _lock_path(cfg):
@@ -126,15 +164,22 @@ def run(args, cfg, timeout=120):
         try:
             result = subprocess.run(command(cfg) + args, capture_output=True, text=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise YouTubeError('youtube_' + type(error).__name__) from None
+            reason = 'youtube_' + type(error).__name__
+            _record_diagnostic(cfg, args, reason, None)
+            _pause_source(cfg, reason)
+            raise YouTubeError(reason) from None
         if result.returncode:
             reason = metadata_failure(result.stderr)
-            if reason in {'youtube_bot_check', 'youtube_rate_limited'}:
-                db, state = _request_state(cfg)
-                state['failures'] = min(5, state['failures'] + 1)
-                state['reason'] = reason
-                state['blockedUntil'] = int(time.time()) + min(86400, 3600 * 2 ** (state['failures'] - 1))
-                _save_request_state(db, state)
+            if reason == 'youtube_metadata_failed' and '--load-info-json' in args:
+                reason = 'youtube_transfer_failed'
+            _record_diagnostic(cfg, args, reason, result.returncode)
+            # Unknown metadata failures may also be an upstream block. Pause
+            # rather than trying the entire backlog while the cause is unclear.
+            if reason in {'youtube_bot_check', 'youtube_rate_limited', 'youtube_metadata_failed',
+                          'youtube_http_403', 'youtube_upstream_server_error', 'youtube_network_error',
+                          'youtube_challenge_runtime_failed', 'youtube_po_token_required',
+                          'youtube_authentication_required', 'youtube_transfer_failed'}:
+                _pause_source(cfg, reason)
             raise YouTubeError(reason)
         # A successful recovery probe is the only event that clears a cooldown
         # streak. Informational PO-token warnings on success are ignored.
@@ -154,7 +199,8 @@ def command(cfg):
             '--ignore-config', '--no-plugin-dirs', '--plugin-dirs', plugin_directory,
             '--no-cache-dir', '--no-playlist',
             '--js-runtimes', 'deno:' + cfg.get('youtube_deno', '/usr/local/bin/deno'),
-            '--socket-timeout', '20', '--retries', '2', '--extractor-retries', '2']
+            '--socket-timeout', '20', '--retries', '2', '--extractor-retries', '2',
+            '--sleep-requests', '1']
     player_client = cfg.get('youtube_player_client')
     if player_client:
         args.extend(['--extractor-args', 'youtube:player_client=' + player_client])

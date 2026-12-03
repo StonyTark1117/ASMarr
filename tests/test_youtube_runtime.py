@@ -1,5 +1,6 @@
 """Focused tests for yt-dlp diagnostics, pacing and source-wide cooldowns."""
 import contextlib
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -45,6 +46,42 @@ class YouTubeRuntimeTests(unittest.TestCase):
                                        '/opt/asmarr/toolchain/yt-dlp-plugins'])
         self.assertIn('youtube:player_client=mweb', command)
         self.assertIn('youtubepot-bgutilhttp:base_url=http://127.0.0.1:4417', command)
+        self.assertEqual(command[command.index('--sleep-requests') + 1], '1')
+
+    @patch.object(y.subprocess, 'run')
+    def test_failure_records_only_allowlisted_diagnostic_fields(self, run):
+        run.return_value = Mock(returncode=1, stdout='', stderr='ERROR: connection refused https://secret.invalid/?token=secret')
+        with self.assertRaisesRegex(y.YouTubeError, 'youtube_network_error'):
+            y.run(['--dump-single-json', 'https://example.invalid'], self.cfg)
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            raw = db.execute('SELECT value FROM meta WHERE key=?', (y.DIAGNOSTIC_KEY,)).fetchone()[0]
+        diagnostic = json.loads(raw)
+        self.assertEqual(diagnostic['stage'], 'metadata')
+        self.assertEqual(diagnostic['reason'], 'youtube_network_error')
+        self.assertEqual(set(diagnostic), {'stage', 'reason', 'exitCode', 'client', 'timestamp'})
+        self.assertNotIn('secret', raw)
+
+    @patch.object(y.subprocess, 'run')
+    def test_unknown_transfer_failure_is_not_called_metadata_failure(self, run):
+        run.return_value = Mock(returncode=1, stdout='', stderr='unrecognized error')
+        with self.assertRaisesRegex(y.YouTubeError, 'youtube_transfer_failed'):
+            y.run(['--load-info-json', '/tmp/source.json'], self.cfg)
+
+    @patch.object(y.subprocess, 'run')
+    def test_unknown_metadata_failure_pauses_the_backlog(self, run):
+        run.return_value = Mock(returncode=1, stdout='', stderr='unrecognized failure')
+        with self.assertRaisesRegex(y.YouTubeError, 'youtube_metadata_failed'):
+            y.run(['--dump-single-json', 'https://example.invalid'], self.cfg)
+        with self.assertRaisesRegex(y.YouTubeError, 'youtube_paused_source'):
+            y.run(['--dump-single-json', 'https://example.invalid'], self.cfg)
+        self.assertEqual(run.call_count, 1)
+
+    @patch.object(y.subprocess, 'run')
+    def test_missing_state_database_fails_closed(self, run):
+        with self.assertRaisesRegex(y.YouTubeError, 'youtube_request_state_unavailable'):
+            y.run(['--dump-single-json', 'https://example.invalid'],
+                  dict(self.cfg, state_db=str(self.db_path) + '.missing'))
+        run.assert_not_called()
 
     @patch.object(y.subprocess, 'run')
     def test_bot_check_starts_persistent_cooldown_without_repeating_requests(self, run):

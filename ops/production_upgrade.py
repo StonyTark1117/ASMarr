@@ -543,11 +543,16 @@ def read_protected(path):
     return json.loads(path.read_text())
 
 
-def prior_certification(path, release):
+def prior_certification(path, release, allow_held=False):
     prior = read_protected(path)
     runtime = read_protected(prior['runtimeEvidence'])
     plex = read_protected(prior['plexPreservation'])
-    if (prior.get('ready') is not True or prior.get('schedulerRestored') is not True
+    resumed = prior.get('ready') is True and prior.get('schedulerRestored') is True
+    held = (allow_held and prior.get('heldValidationPassed') is True
+            and prior.get('activationStatus') == 'maintenance-held'
+            and prior.get('schedulerRestored') is False and prior.get('queuedWorkPreserved') is True
+            and prior.get('existingVideoPreserved') is True)
+    if (not (resumed or held)
             or prior.get('sourceCommit') != release.get('sourceCommit')
             or prior.get('artifactSha256') != release.get('artifactSha256')
             or runtime.get('testedCommit') != release.get('sourceCommit')
@@ -565,15 +570,18 @@ def prior_certification(path, release):
 
 
 def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, prior_upgrade,
-                             stamp, include_removal_tests, leave_maintenance_held=False):
+                             stamp, include_removal_tests, leave_maintenance_held=False, from_held=False):
     """Explicit maintenance path; every failed attempt remains stopped for review.
 
     The candidate must pass the synthetic boot probe BEFORE acquiring the live
     lease. Queued commands and task rows are never rewritten or discarded.
     """
     if os.geteuid()!=0:raise ValueError('maintenance_upgrade_requires_root')
-    if MAINTENANCE_DROPIN.exists() or MAINTENANCE_DROPIN.is_symlink():
+    if not from_held and (MAINTENANCE_DROPIN.exists() or MAINTENANCE_DROPIN.is_symlink()):
         raise ValueError('maintenance_dropin_already_exists')
+    if from_held:
+        require_hold_configuration()
+        require_maintenance_status()
     probe = ACCEPTANCE / ('maintenance-probe-' + stamp + '.json')
     evidence('maintenance_probe.py','--application',stage,'--expected-hash',proposed['artifactSha256'],
              '--commit',proposed['sourceCommit'],'--output',probe)
@@ -621,15 +629,28 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
         phase='capture-plex-baseline'
         baseline=ACCEPTANCE/('plex-before-queued-upgrade-'+stamp+'.json')
         evidence('plex_invariants.py','capture','--baseline',baseline,'--include-video')
-        phase='install-maintenance-hold';write_owned_dropin(MAINTENANCE_DROPIN,MAINTENANCE_CONTENT)
+        phase='install-maintenance-hold'
+        if not from_held:write_owned_dropin(MAINTENANCE_DROPIN,MAINTENANCE_CONTENT)
         phase='validate-maintenance-hold';require_hold_configuration()
         # The only protected configuration delta in this repair is the
         # reviewed anonymous runtime transition. Do it while the worker is
         # stopped, retain exact preimages in the backup, and reject any host
         # which already has a competing dedicated provider/drop-in.
-        phase='migrate-youtube-runtime-config';runtime_config=migrate_youtube_runtime_config()
-        phase='install-youtube-runtime-units';runtime_units=install_youtube_runtime_units(stage)
-        phase='validate-youtube-runtime-migration';expected=reviewed_runtime_invariants(before)
+        if from_held:
+            # A held follow-up changes no provider configuration or units.
+            for key, expected_value in {**{k:v[1] for k,v in LEGACY_YOUTUBE_RUNTIME.items()}, **YOUTUBE_RUNTIME_SETTINGS}.items():
+                if _yaml_scalar_line((CONFIG/'sources.yaml').read_text(), key).group('value').strip() != expected_value:
+                    raise ValueError('youtube_runtime_setting_requires_operator_review')
+            for installed, packaged in ((YOUTUBE_PROVIDER_UNIT, stage/'packaging/asmarr-bgutil-provider.service'),
+                                        (YOUTUBE_RUNTIME_DROPIN, stage/'packaging/asmarr-youtube-runtime.conf')):
+                if _regular_file_state(installed)['content'] != _regular_file_state(packaged)['content']:
+                    raise ValueError('youtube_runtime_unit_requires_operator_review')
+            runtime_config={'beforeSha256':None,'afterSha256':None,'changedKeys':[]}
+            expected=before
+        else:
+            phase='migrate-youtube-runtime-config';runtime_config=migrate_youtube_runtime_config()
+            phase='install-youtube-runtime-units';runtime_units=install_youtube_runtime_units(stage)
+            phase='validate-youtube-runtime-migration';expected=reviewed_runtime_invariants(before)
         phase='record-youtube-runtime-migration'
         protected_json(backup/'youtube-runtime-migration.json',{
             key:value for key,value in runtime_config.items() if key not in {'state','updated'}})
@@ -749,11 +770,13 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
         raise
 
 
-def _deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None, preserve_existing_video=False, include_removal_tests=False, preserve_queued_work=False, leave_maintenance_held=False):
+def _deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None, preserve_existing_video=False, include_removal_tests=False, preserve_queued_work=False, leave_maintenance_held=False, from_held=False):
     if not re.fullmatch('[a-f0-9]{40}', commit) or not re.fullmatch('[a-f0-9]{64}', expected_hash):
         raise ValueError('full_release_identity_required')
     if leave_maintenance_held and not preserve_queued_work:
         raise ValueError('maintenance_hold_requires_queued_work_preservation')
+    if from_held and not (leave_maintenance_held and preserve_queued_work and prior_upgrade):
+        raise ValueError('held_followup_requires_held_queued_upgrade_and_prior_proof')
     ci = requests.get(f'https://api.github.com/repos/StonyTark1117/ASMarr/actions/runs/{ci_run}', timeout=30)
     ci.raise_for_status(); ci = ci.json()
     if ci.get('head_sha') != commit or ci.get('status') != 'completed' or ci.get('conclusion') != 'success':
@@ -761,7 +784,7 @@ def _deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None
     release = json.loads((ACCEPTANCE / 'deployed-release.json').read_text())
     accepted = json.loads((ACCEPTANCE / 'production-accepted.json').read_text())
     if prior_upgrade:
-        accepted = prior_certification(prior_upgrade, release)
+        accepted = prior_certification(prior_upgrade, release, allow_held=from_held)
     if preserve_existing_video and not prior_upgrade:
         raise ValueError('existing_video_requires_exact_prior_upgrade_certification')
     if preserve_queued_work and (not preserve_existing_video or not prior_upgrade):
@@ -784,7 +807,7 @@ def _deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None
         raise ValueError('staged_release_hash_mismatch')
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     if preserve_queued_work:
-        return deploy_preserving_queued(stage,fixtures,proposed,ci,release,accepted,prior_upgrade,stamp,include_removal_tests,leave_maintenance_held)
+        return deploy_preserving_queued(stage,fixtures,proposed,ci,release,accepted,prior_upgrade,stamp,include_removal_tests,leave_maintenance_held,from_held)
     backup = BACKUPS / ('production-video-' + stamp)
     backup.mkdir(mode=0o700, parents=True)
     shutil.copytree(CONFIG, backup / 'config')
@@ -872,7 +895,7 @@ def _deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None
         raise
 
 
-def deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None, preserve_existing_video=False, include_removal_tests=False, preserve_queued_work=False, leave_maintenance_held=False):
+def deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None, preserve_existing_video=False, include_removal_tests=False, preserve_queued_work=False, leave_maintenance_held=False, from_held=False):
     global _video_digest_cache
     if _video_digest_cache is not None:
         raise RuntimeError('production_upgrade_already_running')
@@ -880,7 +903,7 @@ def deploy(payload, fixtures, commit, ci_run, expected_hash, prior_upgrade=None,
     try:
         return _deploy(payload, fixtures, commit, ci_run, expected_hash,
                        prior_upgrade, preserve_existing_video,
-                       include_removal_tests, preserve_queued_work, leave_maintenance_held)
+                       include_removal_tests, preserve_queued_work, leave_maintenance_held, from_held)
     finally:
         _video_digest_cache=None
 
@@ -899,8 +922,9 @@ if __name__ == '__main__':
                         help='Require prior video proof; probe and hold replacement while preserving queued commands/checkpoints. Failures remain stopped for operator review.')
     parser.add_argument('--leave-maintenance-held', action='store_true',
                         help='Keep the verified replacement in maintenance mode for controlled source canaries.')
+    parser.add_argument('--from-maintenance-held', action='store_true', help='Upgrade an exactly certified held release while retaining its hold.')
     args = parser.parse_args()
-    result = deploy(args.payload, args.fixtures, args.commit, args.ci_run, args.artifact_sha256, args.prior_upgrade_proof, args.preserve_existing_video, args.include_removal_tests, args.preserve_queued_work, args.leave_maintenance_held)
+    result = deploy(args.payload, args.fixtures, args.commit, args.ci_run, args.artifact_sha256, args.prior_upgrade_proof, args.preserve_existing_video, args.include_removal_tests, args.preserve_queued_work, args.leave_maintenance_held, args.from_maintenance_held)
     # The maintenance-held result intentionally has no generic ``scope`` field:
     # its activation status is the authoritative description of the next step.
     # Keep the command's final reporting path non-mutating so a successful held

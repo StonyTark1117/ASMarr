@@ -277,6 +277,17 @@ class ProductionUpgradeTests(unittest.TestCase):
         prior = dict(self.old,ready=True,schedulerRestored=True,runtimeEvidence='runtime.json',plexPreservation='plex.json')
         (self.acceptance/'prior.json').write_text(json.dumps(prior))
         self.assertTrue(upgrade.prior_certification('prior.json',self.old)['ready'])
+        held = dict(self.old, heldValidationPassed=True, activationStatus='maintenance-held',
+                    schedulerRestored=False, queuedWorkPreserved=True, existingVideoPreserved=True,
+                    runtimeEvidence='runtime.json', plexPreservation='plex.json')
+        (self.acceptance/'held.json').write_text(json.dumps(held))
+        with self.assertRaisesRegex(ValueError, 'does_not_certify'):
+            upgrade.prior_certification('held.json', self.old)
+        self.assertTrue(upgrade.prior_certification('held.json', self.old, allow_held=True)['ready'])
+        held['queuedWorkPreserved'] = False
+        (self.acceptance/'held.json').write_text(json.dumps(held))
+        with self.assertRaisesRegex(ValueError, 'does_not_certify'):
+            upgrade.prior_certification('held.json', self.old, allow_held=True)
         runtime['testedCommit'] = 'f'*40
         (self.acceptance/'runtime.json').write_text(json.dumps(runtime))
         with self.assertRaisesRegex(ValueError, 'does_not_certify'):

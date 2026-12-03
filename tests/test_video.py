@@ -57,7 +57,12 @@ class VideoTests(unittest.TestCase):
         self.db.execute("INSERT INTO media_assets(recording_key,media_kind,wanted,state) VALUES('recording','Audio',1,'wanted')")
         self.cfg = {'output_root': str(self.audio), 'video_root': str(self.video),
                     'download_root': str(self.downloads), 'video_free_space_gib': 0,
-                    'video_concurrency': 1, 'youtube_binary': '/usr/bin/false'}
+                    'video_concurrency': 1, 'youtube_binary': '/usr/bin/false',
+                    'state_db': str(self.root / 'youtube-state.db')}
+        with sqlite3.connect(self.cfg['state_db']) as state:
+            state.execute('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT)')
+        pacing = patch.object(v.youtube_source.time, 'sleep')
+        pacing.start(); self.addCleanup(pacing.stop)
         self.db.commit()
         submitted = patch.object(b.core.Reddit, 'submitted', return_value=([], None))
         self.submitted = submitted.start()
