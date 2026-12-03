@@ -156,12 +156,21 @@ def _regular_file_state(path, allow_missing=False):
             'mode': info.st_mode & 0o7777, 'uid': info.st_uid, 'gid': info.st_gid}
 
 
-def _atomic_owned_write(path, content, mode=0o644, uid=0, gid=0):
-    """Atomically write a root-owned regular file without following links."""
+def _atomic_owned_write(path, content, mode=0o644, uid=0, gid=0, expected_parent=None):
+    """Atomically write a reviewed regular file without following links."""
     path = Path(path)
     parent = path.parent
     parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    if parent.is_symlink() or parent.stat().st_uid != 0 or parent.stat().st_mode & 0o022:
+    parent_state = parent.stat()
+    if parent.is_symlink():
+        raise ValueError('runtime_file_parent_requires_operator_review')
+    if expected_parent is None:
+        valid_parent = parent_state.st_uid == 0 and not parent_state.st_mode & 0o022
+    else:
+        owner_uid, owner_gid, parent_mode = expected_parent
+        valid_parent = (parent_state.st_uid == owner_uid and parent_state.st_gid == owner_gid
+                        and (parent_state.st_mode & 0o7777) == parent_mode)
+    if not valid_parent:
         raise ValueError('runtime_file_parent_requires_operator_review')
     if path.exists() or path.is_symlink():
         _regular_file_state(path)
@@ -210,7 +219,12 @@ def migrate_youtube_runtime_config(path=CONFIG / 'sources.yaml'):
         else:
             revised += ('' if revised.endswith('\n') else '\n') + key + ': ' + expected + '\n'
     updated = revised.encode('utf-8')
-    _atomic_owned_write(path, updated, state['mode'], state['uid'], state['gid'])
+    # /etc/asmarr is intentionally private to the service account.  It is
+    # permitted only when it exactly matches the protected source file's owner
+    # and restrictive directory mode; all other managed files retain the
+    # root-owned-parent requirement in _atomic_owned_write.
+    _atomic_owned_write(path, updated, state['mode'], state['uid'], state['gid'],
+                        expected_parent=(state['uid'], state['gid'], 0o700))
     return {'state': state, 'updated': updated,
             'beforeSha256': hashlib.sha256(state['content']).hexdigest(),
             'afterSha256': hashlib.sha256(updated).hexdigest(),
@@ -222,7 +236,8 @@ def rollback_youtube_runtime_config(migration):
     current = _regular_file_state(state['path'])
     if current['content'] != migration['updated']:
         raise ValueError('youtube_runtime_config_changed_during_rollback')
-    _atomic_owned_write(state['path'], state['content'], state['mode'], state['uid'], state['gid'])
+    _atomic_owned_write(state['path'], state['content'], state['mode'], state['uid'], state['gid'],
+                        expected_parent=(state['uid'], state['gid'], 0o700))
 
 
 def install_youtube_runtime_units(stage):

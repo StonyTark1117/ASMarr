@@ -23,7 +23,7 @@ class ProductionUpgradeTests(unittest.TestCase):
                         'youtube_enabled: true\n')
             config.write_text(original)
             written = []
-            def replace(path, content, mode, uid, gid):
+            def replace(path, content, mode, uid, gid, expected_parent=None):
                 written.append((Path(path), content, mode, uid, gid))
                 Path(path).write_bytes(content)
             with patch.object(upgrade, '_atomic_owned_write', side_effect=replace):
@@ -44,6 +44,23 @@ class ProductionUpgradeTests(unittest.TestCase):
             config.write_text('youtube_binary: /custom/yt-dlp\nyoutube_deno: /usr/local/bin/deno\n')
             with self.assertRaisesRegex(ValueError, 'requires_operator_review'):
                 upgrade.migrate_youtube_runtime_config(config)
+
+    def test_atomic_write_allows_only_reviewed_private_service_config_parent(self):
+        with tempfile.TemporaryDirectory() as name:
+            parent = Path(name) / 'config'
+            parent.mkdir(mode=0o700)
+            parent.chmod(0o700)
+            config = parent / 'sources.yaml'
+            config.write_text('before')
+            config.chmod(0o600)
+            owner = config.stat()
+            upgrade._atomic_owned_write(config, b'after', 0o600, owner.st_uid, owner.st_gid,
+                                        expected_parent=(owner.st_uid, owner.st_gid, 0o700))
+            self.assertEqual(config.read_bytes(), b'after')
+            parent.chmod(0o750)
+            with self.assertRaisesRegex(ValueError, 'requires_operator_review'):
+                upgrade._atomic_owned_write(config, b'rejected', 0o600, owner.st_uid, owner.st_gid,
+                                            expected_parent=(owner.st_uid, owner.st_gid, 0o700))
 
     def test_reviewed_runtime_invariants_reject_unrelated_state_change(self):
         before = {'sourceSettingsHash': 'before', 'protectedConfigHash': 'before', 'queueRows': 1}
