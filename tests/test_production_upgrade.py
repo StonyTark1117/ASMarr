@@ -500,6 +500,28 @@ class QueuedUpgradeTests(unittest.TestCase):
             self.assertEqual(0,db.execute('SELECT count(*) FROM task_locks').fetchone()[0])
         self.assertEqual(self.service.call_args_list[-1].args,('start',))
 
+    def test_followup_of_held_release_keeps_hold_and_existing_runtime(self):
+        self.maintenance.parent.mkdir(parents=True, exist_ok=True)
+        self.maintenance.write_text(upgrade.MAINTENANCE_CONTENT)
+        (self.config/'sources.yaml').write_text(
+            'youtube_binary: /opt/asmarr/toolchain/yt-dlp\n'
+            'youtube_deno: /opt/asmarr/toolchain/deno\n'
+            'youtube_player_client: mweb\n'
+            'youtube_pot_provider_base_url: http://127.0.0.1:4417\n')
+        (self.stage/'packaging').mkdir()
+        provider = self.root/'provider.service'; dropin = self.root/'provider.conf'
+        provider.write_text('provider'); dropin.write_text('dropin')
+        (self.stage/'packaging/asmarr-bgutil-provider.service').write_text('provider')
+        (self.stage/'packaging/asmarr-youtube-runtime.conf').write_text('dropin')
+        with patch.multiple(upgrade, YOUTUBE_PROVIDER_UNIT=provider, YOUTUBE_RUNTIME_DROPIN=dropin):
+            result=upgrade.deploy_preserving_queued(self.stage,self.root/'fixtures',self.proposed,
+                self.ci.json(),self.old,self.accepted,'prior.json','fixture',False,True,True)
+        self.assertTrue(result['heldValidationPassed'])
+        self.assertFalse(result['schedulerRestored'])
+        self.assertTrue(self.maintenance.exists())
+        upgrade.migrate_youtube_runtime_config.assert_not_called()
+        upgrade.install_youtube_runtime_units.assert_not_called()
+
     def test_failed_prelaunch_probe_never_acquires_live_lease_or_stops_service(self):
         self.bad_probe=True
         with self.assertRaisesRegex(ValueError,'probe_not_certified'):self.run_upgrade()
