@@ -901,4 +901,9 @@ if __name__ == '__main__':
                         help='Keep the verified replacement in maintenance mode for controlled source canaries.')
     args = parser.parse_args()
     result = deploy(args.payload, args.fixtures, args.commit, args.ci_run, args.artifact_sha256, args.prior_upgrade_proof, args.preserve_existing_video, args.include_removal_tests, args.preserve_queued_work, args.leave_maintenance_held)
-    print(json.dumps({k:result[k] for k in ('sourceCommit','artifactSha256','backup','scope','schedulerRestored')}))
+    # The maintenance-held result intentionally has no generic ``scope`` field:
+    # its activation status is the authoritative description of the next step.
+    # Keep the command's final reporting path non-mutating so a successful held
+    # deployment is never reported as a failed upgrade after its evidence has
+    # already been committed.
+    print(json.dumps({k:result.get(k) for k in ('sourceCommit','artifactSha256','backup','scope','schedulerRestored')}))
