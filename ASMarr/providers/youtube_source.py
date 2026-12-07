@@ -137,6 +137,12 @@ def _pause_source(cfg, reason):
     _save_request_state(db, state)
 
 
+def pause_quality_failure(cfg):
+    """Pause a source whose usable video formats have collapsed to SD."""
+    _record_diagnostic(cfg, [], 'youtube_hd_formats_unavailable', None)
+    _pause_source(cfg, 'youtube_hd_formats_unavailable')
+
+
 def _lock_path(cfg):
     configured = cfg.get('youtube_lock_file')
     if configured:
@@ -208,6 +214,9 @@ def command(cfg):
             '--js-runtimes', 'deno:' + cfg.get('youtube_deno', '/usr/local/bin/deno'),
             '--socket-timeout', '20', '--retries', '2', '--extractor-retries', '2',
             '--sleep-requests', '1']
+    cookies_file = cfg.get('youtube_cookies_file')
+    if cookies_file:
+        args.extend(['--cookies', str(cookies_file)])
     player_client = cfg.get('youtube_player_client')
     if player_client:
         args.extend(['--extractor-args', 'youtube:player_client=' + player_client])

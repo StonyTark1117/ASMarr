@@ -731,6 +731,17 @@ def download_video(db, cfg, key, candidate, audio_importer=None):
                                               trusted=True, topic_pattern=youtube_source.TOPIC_PATTERN)
         if not ok:
             raise VideoUnavailable(reason)
+        # A degraded YouTube player response can expose only the progressive
+        # 360p stream while the upload's HD adaptive streams disappear. Do not
+        # turn that temporary source failure into a permanent library import.
+        # Allow minor nonstandard display heights (the existing library has
+        # 716-line HD recordings) while rejecting the 360p fallback.
+        minimum_height = min(700, candidate.get('max_height') or 700)
+        available_height = max((int(fmt.get('height') or 0) for fmt in (info.get('formats') or [])
+                                if isinstance(fmt, dict) and fmt.get('vcodec') not in (None, 'none')), default=0)
+        if available_height < minimum_height:
+            youtube_source.pause_quality_failure(cfg)
+            raise ValueError('youtube_hd_formats_unavailable')
         # Flat channel listings often omit publication dates. Use validated
         # metadata for video naming without rewriting any existing audio record.
         candidate = dict(candidate, published=youtube_source.published(info))
@@ -754,6 +765,11 @@ def download_video(db, cfg, key, candidate, audio_importer=None):
         downloaded = Path(p.stdout.strip().splitlines()[-1]).resolve()
         if not downloaded.is_relative_to(Path(work).resolve()) or downloaded.suffix.lower() not in VIDEO_EXTENSIONS:
             raise ValueError('video_download_output_invalid')
+        actual_height = max((int(stream.get('height') or 0) for stream in probe(downloaded)['streams']
+                             if stream.get('codec_type') == 'video'), default=0)
+        if actual_height < minimum_height:
+            youtube_source.pause_quality_failure(cfg)
+            raise ValueError('youtube_hd_download_unavailable')
         artwork = next((path for path in Path(work).glob('video.*')
                         if path.suffix.lower() in ARTWORK_EXTENSIONS), None)
         return import_video(db, cfg, key, downloaded, candidate, audio_importer, artwork)

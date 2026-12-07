@@ -491,7 +491,8 @@ class VideoTests(unittest.TestCase):
 
     def test_video_transfer_uses_validated_metadata_and_actual_publication_date(self):
         candidate = {'provider':'youtube','provider_id':'abcdefghijk','url':'https://youtu.be/abcdefghijk'}
-        info = {'id':'abcdefghijk','title':'ASMR sleep','duration':700,'availability':'public','upload_date':'20230304'}
+        info = {'id':'abcdefghijk','title':'ASMR sleep','duration':700,'availability':'public','upload_date':'20230304',
+                'formats':[{'height':1080,'vcodec':'av01.0.08M.08','acodec':'none'}]}
         def execute(command, **_):
             if '--dump-single-json' in command:
                 return Mock(returncode=0, stdout=json.dumps(info), stderr='')
@@ -502,12 +503,42 @@ class VideoTests(unittest.TestCase):
             output.write_bytes(b'fixture media')
             return Mock(returncode=0, stdout=str(output), stderr='')
         with patch.object(v.subprocess, 'run', side_effect=execute) as run, \
+             patch.object(v, 'probe', return_value={'streams':[{'codec_type':'video','height':1080}]}) as probe, \
              patch.object(v, 'import_video', return_value={'status':'imported'}) as imported:
             v.download_video(self.db, self.cfg, 'recording', candidate)
         self.assertEqual(run.call_count, 2)  # One metadata request, one media transfer.
         self.assertEqual(imported.call_args.args[4]['published'], 1677888000)
         self.assertEqual(self.db.execute("SELECT published FROM assets WHERE key='recording'").fetchone()[0], 1704067200)
         self.assertEqual(list(self.downloads.iterdir()), [])
+
+    def test_video_refuses_degraded_sd_formats_before_transfer(self):
+        candidate = {'provider':'youtube','provider_id':'abcdefghijk','url':'https://youtu.be/abcdefghijk'}
+        info = {'id':'abcdefghijk','title':'ASMR sleep','duration':700,'availability':'public',
+                'formats':[{'height':360,'vcodec':'avc1.42001e','acodec':'mp4a.40.2'}]}
+        with patch.object(v.youtube_source, 'run', return_value=Mock(stdout=json.dumps(info))) as run, \
+             patch.object(v.youtube_source, 'pause_quality_failure') as pause:
+            with self.assertRaisesRegex(ValueError, 'youtube_hd_formats_unavailable'):
+                v.download_video(self.db, self.cfg, 'recording', candidate)
+        self.assertEqual(run.call_count, 1)
+        pause.assert_called_once()
+
+    def test_video_refuses_sd_output_even_when_hd_was_listed(self):
+        candidate = {'provider':'youtube','provider_id':'abcdefghijk','url':'https://youtu.be/abcdefghijk'}
+        info = {'id':'abcdefghijk','title':'ASMR sleep','duration':700,'availability':'public',
+                'formats':[{'height':1080,'vcodec':'av01.0.08M.08','acodec':'none'}]}
+        def execute(args, *_):
+            if '--dump-single-json' in args:return Mock(stdout=json.dumps(info))
+            output=Path(args[args.index('-o')+1].replace('%(ext)s','mp4'))
+            output.write_bytes(b'fixture media')
+            return Mock(stdout=str(output))
+        with patch.object(v.youtube_source, 'run', side_effect=execute), \
+             patch.object(v, 'probe', return_value={'streams':[{'codec_type':'video','height':360}]}), \
+             patch.object(v.youtube_source, 'pause_quality_failure') as pause, \
+             patch.object(v, 'import_video') as imported:
+            with self.assertRaisesRegex(ValueError, 'youtube_hd_download_unavailable'):
+                v.download_video(self.db, self.cfg, 'recording', candidate)
+        pause.assert_called_once()
+        imported.assert_not_called()
 
     def test_reddit_account_failure_preserves_page_and_opt_out_prevents_resume(self):
         self.db.execute("INSERT INTO identities(creator_id,kind,handle) VALUES(1,'reddit','creator_user')")

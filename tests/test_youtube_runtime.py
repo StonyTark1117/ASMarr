@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import youtube_source as y
+import bridge
 
 
 class YouTubeRuntimeTests(unittest.TestCase):
@@ -58,6 +59,26 @@ class YouTubeRuntimeTests(unittest.TestCase):
         self.assertIn('youtubepot-bgutilhttp:base_url=http://127.0.0.1:4417', command)
         self.assertEqual(command[command.index('--sleep-requests') + 1], '1')
 
+    def test_bridge_keeps_configured_youtube_client(self):
+        config = Path(self.temp.name)
+        (config / 'sources.yaml').write_text('youtube_binary: /usr/local/bin/yt-dlp\n'
+                                             'youtube_deno: /usr/local/bin/deno\n')
+        (config / 'source-secrets.json').write_text('{}')
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            db.execute('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+            with patch.object(bridge, 'CONFIG', config), patch.object(bridge, 'STATE', config), \
+                    patch.object(bridge, 'DB', self.db_path), patch.object(bridge, 'integrations', return_value={}):
+                cfg, _ = bridge.configuration(db)
+        self.assertEqual(cfg['youtube_binary'], '/usr/local/bin/yt-dlp')
+        self.assertNotIn('youtube_player_client', cfg)
+        self.assertNotIn('youtube_pot_provider_base_url', cfg)
+        self.assertNotIn('youtube:player_client=', ' '.join(y.command(cfg)))
+
+    def test_command_uses_private_cookie_jar_when_configured(self):
+        command = y.command({'youtube_cookies_file': '/var/lib/asmarr/youtube-cookies.txt'})
+        self.assertEqual(command[command.index('--cookies') + 1],
+                         '/var/lib/asmarr/youtube-cookies.txt')
+
     @patch.object(y.subprocess, 'run')
     def test_failure_records_only_allowlisted_diagnostic_fields(self, run):
         run.return_value = Mock(returncode=1, stdout='', stderr='ERROR: connection refused https://secret.invalid/?token=secret')
@@ -96,6 +117,17 @@ class YouTubeRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(y.YouTubeError, 'youtube_paused_source'):
             y.run(['--dump-single-json', 'https://example.invalid'], self.cfg)
         self.assertEqual(run.call_count, 1)
+
+    @patch.object(y.subprocess, 'run')
+    def test_sd_only_quality_failure_pauses_without_a_second_request(self, run):
+        y.pause_quality_failure(self.cfg)
+        with self.assertRaisesRegex(y.YouTubeError, 'youtube_paused_source'):
+            y.run(['--dump-single-json', 'https://example.invalid'], self.cfg)
+        run.assert_not_called()
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            diagnostic=json.loads(db.execute('SELECT value FROM meta WHERE key=?',
+                                             (y.DIAGNOSTIC_KEY,)).fetchone()[0])
+        self.assertEqual(diagnostic['reason'], 'youtube_hd_formats_unavailable')
 
     @patch.object(y.subprocess, 'run')
     def test_missing_state_database_fails_closed(self, run):
