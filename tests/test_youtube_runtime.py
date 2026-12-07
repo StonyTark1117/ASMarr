@@ -129,6 +129,28 @@ class YouTubeRuntimeTests(unittest.TestCase):
                                              (y.DIAGNOSTIC_KEY,)).fetchone()[0])
         self.assertEqual(diagnostic['reason'], 'youtube_hd_formats_unavailable')
 
+    def test_low_bitrate_audio_is_rejected_and_pauses_source(self):
+        work = Path(self.temp.name)
+        output = work / 'audio.m4a'
+        output.write_bytes(b'audio fixture')
+        with patch.object(y, 'run', return_value=Mock(stdout=str(output))) as download, \
+                patch.object(y.subprocess, 'run', return_value=Mock(stdout='{"streams":[{"bit_rate":"96000"}]}')):
+            with self.assertRaisesRegex(y.YouTubeError, 'youtube_audio_bitrate_unavailable'):
+                y.download({'id': 'example'}, work, self.cfg)
+        download.assert_called_once()
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            state = json.loads(db.execute('SELECT value FROM meta WHERE key=?', (y.COOLDOWN_KEY,)).fetchone()[0])
+        self.assertEqual(state['reason'], 'youtube_audio_bitrate_unavailable')
+        self.assertGreater(state['blockedUntil'], 0)
+
+    def test_expected_bitrate_audio_is_accepted(self):
+        work = Path(self.temp.name)
+        output = work / 'audio.m4a'
+        output.write_bytes(b'audio fixture')
+        with patch.object(y, 'run', return_value=Mock(stdout=str(output))), \
+                patch.object(y.subprocess, 'run', return_value=Mock(stdout='{"streams":[{"bit_rate":"127999"}]}')):
+            self.assertEqual(y.download({'id': 'example'}, work, self.cfg), output)
+
     @patch.object(y.subprocess, 'run')
     def test_missing_state_database_fails_closed(self, run):
         with self.assertRaisesRegex(y.YouTubeError, 'youtube_request_state_unavailable'):

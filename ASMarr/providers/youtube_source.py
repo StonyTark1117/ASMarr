@@ -137,10 +137,10 @@ def _pause_source(cfg, reason):
     _save_request_state(db, state)
 
 
-def pause_quality_failure(cfg):
-    """Pause a source whose usable video formats have collapsed to SD."""
-    _record_diagnostic(cfg, [], 'youtube_hd_formats_unavailable', None)
-    _pause_source(cfg, 'youtube_hd_formats_unavailable')
+def pause_quality_failure(cfg, reason='youtube_hd_formats_unavailable'):
+    """Pause a source whose usable media formats have lost expected quality."""
+    _record_diagnostic(cfg, [], reason, None)
+    _pause_source(cfg, reason)
 
 
 def _lock_path(cfg):
@@ -321,4 +321,15 @@ def download(info, workdir, cfg):
         raise YouTubeError('youtube_unexpected_output')
     if output.stat().st_size > cfg.get('max_file_bytes', 2147483648):
         raise YouTubeError('youtube_file_too_large')
+    try:
+        probe = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
+                                '-show_entries', 'stream=bit_rate', '-of', 'json', str(output)],
+                               capture_output=True, text=True, timeout=30, check=True)
+        streams = json.loads(probe.stdout)['streams']
+        bitrate = int(streams[0]['bit_rate'])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError):
+        raise YouTubeError('youtube_audio_probe_failed') from None
+    if bitrate < 120000:
+        pause_quality_failure(cfg, 'youtube_audio_bitrate_unavailable')
+        raise YouTubeError('youtube_audio_bitrate_unavailable')
     return output
