@@ -562,7 +562,18 @@ def prior_certification(path, release, allow_held=False):
     runtime = read_protected(prior['runtimeEvidence'])
     plex = read_protected(prior['plexPreservation'])
     resumed = prior.get('ready') is True and prior.get('schedulerRestored') is True
-    held = (allow_held and prior.get('heldValidationPassed') is True
+    activated = []
+    prior_path = Path(path)
+    if not prior_path.is_absolute():
+        prior_path = ACCEPTANCE / prior_path
+    for candidate in ACCEPTANCE.glob('hd-source-activation-*.json'):
+        proof = read_protected(candidate)
+        if proof.get('heldProof') == str(prior_path.resolve()) and \
+                proof.get('sourceCommit') == release.get('sourceCommit'):
+            activated.append(proof)
+    activation_proven = (len(activated) == 1 and activated[0].get('maintenanceHeld') is False
+                         and activated[0].get('audioQueueEnabled') is True)
+    held = ((allow_held or activation_proven) and prior.get('heldValidationPassed') is True
             and prior.get('activationStatus') == 'maintenance-held'
             and prior.get('schedulerRestored') is False and prior.get('queuedWorkPreserved') is True
             and prior.get('existingVideoPreserved') is True)

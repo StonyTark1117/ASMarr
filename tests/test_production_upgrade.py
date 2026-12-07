@@ -306,6 +306,15 @@ class ProductionUpgradeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'does_not_certify'):
             upgrade.prior_certification('held.json', self.old)
         self.assertTrue(upgrade.prior_certification('held.json', self.old, allow_held=True)['ready'])
+        activation = {'heldProof': str((self.acceptance / 'held.json').resolve()),
+                      'sourceCommit': self.old['sourceCommit'], 'maintenanceHeld': False,
+                      'audioQueueEnabled': True}
+        (self.acceptance / 'hd-source-activation-fixture.json').write_text(json.dumps(activation))
+        self.assertTrue(upgrade.prior_certification('held.json', self.old)['ready'])
+        activation['maintenanceHeld'] = True
+        (self.acceptance / 'hd-source-activation-fixture.json').write_text(json.dumps(activation))
+        with self.assertRaisesRegex(ValueError, 'does_not_certify'):
+            upgrade.prior_certification('held.json', self.old)
         held['queuedWorkPreserved'] = False
         (self.acceptance/'held.json').write_text(json.dumps(held))
         with self.assertRaisesRegex(ValueError, 'does_not_certify'):
