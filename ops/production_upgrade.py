@@ -49,8 +49,8 @@ LEGACY_YOUTUBE_RUNTIME = {
     'youtube_deno': ('/usr/local/bin/deno', '/opt/asmarr/toolchain/deno'),
 }
 YOUTUBE_RUNTIME_SETTINGS = {
-    'youtube_player_client': 'mweb',
-    'youtube_pot_provider_base_url': 'http://127.0.0.1:4417',
+    'youtube_player_client': 'null',
+    'youtube_pot_provider_base_url': 'null',
 }
 _video_digest_cache = None
 
@@ -238,6 +238,20 @@ def rollback_youtube_runtime_config(migration):
         raise ValueError('youtube_runtime_config_changed_during_rollback')
     _atomic_owned_write(state['path'], state['content'], state['mode'], state['uid'], state['gid'],
                         expected_parent=(state['uid'], state['gid'], 0o700))
+
+
+def installed_youtube_runtime_matches(stage):
+    """Recognize an already migrated runtime without rewriting its source config."""
+    config = (CONFIG / 'sources.yaml').read_text()
+    for key, expected in {**{k: v[1] for k, v in LEGACY_YOUTUBE_RUNTIME.items()},
+                          **YOUTUBE_RUNTIME_SETTINGS}.items():
+        if _yaml_scalar_line(config, key).group('value').strip() != expected:
+            return False
+    for installed, packaged in ((YOUTUBE_PROVIDER_UNIT, stage / 'packaging/asmarr-bgutil-provider.service'),
+                                (YOUTUBE_RUNTIME_DROPIN, stage / 'packaging/asmarr-youtube-runtime.conf')):
+        if _regular_file_state(installed)['content'] != _regular_file_state(packaged)['content']:
+            return False
+    return True
 
 
 def install_youtube_runtime_units(stage):
@@ -636,15 +650,10 @@ def deploy_preserving_queued(stage, fixtures, proposed, ci, release, accepted, p
         # reviewed anonymous runtime transition. Do it while the worker is
         # stopped, retain exact preimages in the backup, and reject any host
         # which already has a competing dedicated provider/drop-in.
-        if from_held:
-            # A held follow-up changes no provider configuration or units.
-            for key, expected_value in {**{k:v[1] for k,v in LEGACY_YOUTUBE_RUNTIME.items()}, **YOUTUBE_RUNTIME_SETTINGS}.items():
-                if _yaml_scalar_line((CONFIG/'sources.yaml').read_text(), key).group('value').strip() != expected_value:
-                    raise ValueError('youtube_runtime_setting_requires_operator_review')
-            for installed, packaged in ((YOUTUBE_PROVIDER_UNIT, stage/'packaging/asmarr-bgutil-provider.service'),
-                                        (YOUTUBE_RUNTIME_DROPIN, stage/'packaging/asmarr-youtube-runtime.conf')):
-                if _regular_file_state(installed)['content'] != _regular_file_state(packaged)['content']:
-                    raise ValueError('youtube_runtime_unit_requires_operator_review')
+        if from_held or installed_youtube_runtime_matches(stage):
+            # A follow-up release changes no provider configuration or units.
+            if not installed_youtube_runtime_matches(stage):
+                raise ValueError('youtube_runtime_setting_requires_operator_review')
             runtime_config={'beforeSha256':None,'afterSha256':None,'changedKeys':[]}
             expected=before
         else:

@@ -32,8 +32,8 @@ class ProductionUpgradeTests(unittest.TestCase):
                                                             'youtube_player_client', 'youtube_pot_provider_base_url'])
                 self.assertIn(b'youtube_binary: /opt/asmarr/toolchain/yt-dlp', config.read_bytes())
                 self.assertIn(b'youtube_deno: /opt/asmarr/toolchain/deno', config.read_bytes())
-                self.assertIn(b'youtube_player_client: mweb', config.read_bytes())
-                self.assertIn(b'youtube_pot_provider_base_url: http://127.0.0.1:4417', config.read_bytes())
+                self.assertIn(b'youtube_player_client: null', config.read_bytes())
+                self.assertIn(b'youtube_pot_provider_base_url: null', config.read_bytes())
                 upgrade.rollback_youtube_runtime_config(migration)
             self.assertEqual(config.read_text(), original)
             self.assertEqual(len(written), 2)
@@ -44,6 +44,28 @@ class ProductionUpgradeTests(unittest.TestCase):
             config.write_text('youtube_binary: /custom/yt-dlp\nyoutube_deno: /usr/local/bin/deno\n')
             with self.assertRaisesRegex(ValueError, 'requires_operator_review'):
                 upgrade.migrate_youtube_runtime_config(config)
+
+    def test_followup_runtime_requires_default_client_and_matching_units(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            config = root / 'config'; config.mkdir()
+            source = config / 'sources.yaml'
+            source.write_text('youtube_binary: /opt/asmarr/toolchain/yt-dlp\n'
+                              'youtube_deno: /opt/asmarr/toolchain/deno\n'
+                              'youtube_player_client: null\n'
+                              'youtube_pot_provider_base_url: null\n')
+            stage = root / 'stage'; (stage / 'packaging').mkdir(parents=True)
+            provider = root / 'provider.service'; dropin = root / 'provider.conf'
+            for path, content in ((provider, 'provider'), (dropin, 'dropin'),
+                                  (stage / 'packaging/asmarr-bgutil-provider.service', 'provider'),
+                                  (stage / 'packaging/asmarr-youtube-runtime.conf', 'dropin')):
+                path.write_text(content)
+            with patch.multiple(upgrade, CONFIG=config, YOUTUBE_PROVIDER_UNIT=provider,
+                                YOUTUBE_RUNTIME_DROPIN=dropin):
+                self.assertTrue(upgrade.installed_youtube_runtime_matches(stage))
+                source.write_text(source.read_text().replace('youtube_player_client: null',
+                                                             'youtube_player_client: mweb'))
+                self.assertFalse(upgrade.installed_youtube_runtime_matches(stage))
 
     def test_atomic_write_allows_only_reviewed_private_service_config_parent(self):
         with tempfile.TemporaryDirectory() as name:
@@ -468,6 +490,7 @@ class QueuedUpgradeTests(unittest.TestCase):
                  patch.object(upgrade,'require_maintenance_status'),
                  patch.object(upgrade,'require_youtube_runtime'),
                  patch.object(upgrade,'require_hold_configuration'),
+                 patch.object(upgrade,'installed_youtube_runtime_matches',return_value=False),
                  patch.object(upgrade,'evidence',side_effect=evidence),
                  patch.object(upgrade,'write_owned_dropin',side_effect=write_dropin),
                  patch.object(upgrade,'remove_owned_dropin',side_effect=lambda path,content:path.unlink()),
@@ -500,20 +523,28 @@ class QueuedUpgradeTests(unittest.TestCase):
             self.assertEqual(0,db.execute('SELECT count(*) FROM task_locks').fetchone()[0])
         self.assertEqual(self.service.call_args_list[-1].args,('start',))
 
+    def test_followup_release_keeps_existing_youtube_runtime(self):
+        upgrade.installed_youtube_runtime_matches.return_value = True
+        result = self.run_upgrade()
+        self.assertTrue(result['heldValidationPassed'])
+        upgrade.migrate_youtube_runtime_config.assert_not_called()
+        upgrade.install_youtube_runtime_units.assert_not_called()
+
     def test_followup_of_held_release_keeps_hold_and_existing_runtime(self):
         self.maintenance.parent.mkdir(parents=True, exist_ok=True)
         self.maintenance.write_text(upgrade.MAINTENANCE_CONTENT)
         (self.config/'sources.yaml').write_text(
             'youtube_binary: /opt/asmarr/toolchain/yt-dlp\n'
             'youtube_deno: /opt/asmarr/toolchain/deno\n'
-            'youtube_player_client: mweb\n'
-            'youtube_pot_provider_base_url: http://127.0.0.1:4417\n')
+            'youtube_player_client: null\n'
+            'youtube_pot_provider_base_url: null\n')
         (self.stage/'packaging').mkdir()
         provider = self.root/'provider.service'; dropin = self.root/'provider.conf'
         provider.write_text('provider'); dropin.write_text('dropin')
         (self.stage/'packaging/asmarr-bgutil-provider.service').write_text('provider')
         (self.stage/'packaging/asmarr-youtube-runtime.conf').write_text('dropin')
         with patch.multiple(upgrade, YOUTUBE_PROVIDER_UNIT=provider, YOUTUBE_RUNTIME_DROPIN=dropin):
+            upgrade.installed_youtube_runtime_matches.return_value=True
             result=upgrade.deploy_preserving_queued(self.stage,self.root/'fixtures',self.proposed,
                 self.ci.json(),self.old,self.accepted,'prior.json','fixture',False,True,True)
         self.assertTrue(result['heldValidationPassed'])
