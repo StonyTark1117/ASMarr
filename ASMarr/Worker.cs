@@ -23,8 +23,7 @@ public sealed class Worker(Store store,ProviderProcess providers,IHubContext<Sta
         // A terminated process cannot resume an executing command. Backfill
         // checkpoints are safe to requeue; other interrupted mutations remain
         // available for explicit review.
-        store.Execute("UPDATE commands SET state='interrupted',finished=$now,error='Service restarted during execution' WHERE state='running'",("now",DateTimeOffset.UtcNow.ToString("O")));
-        store.InterruptRunningVideoBackfills();
+        store.RecoverOrphanedWork();
         var nextBackfillRecovery=DateTimeOffset.MinValue;
         if(store.Setting("installation.kind")!="fresh"&&store.Setting("recovery.hold")!="true"&&store.Query("SELECT key FROM assets LIMIT 1").Count==0&&File.Exists(System.IO.Path.Combine(store.ConfigRoot,"sources.yaml"))&&store.Query("SELECT id FROM commands WHERE name='migration' AND state='queued'").Count==0)
             store.Enqueue("migration",new {});
@@ -35,6 +34,13 @@ public sealed class Worker(Store store,ProviderProcess providers,IHubContext<Sta
                 // An offline restore is inert even with resumable backfills.
                 if(store.Setting("recovery.hold")=="true")
                 {await Task.Delay(TimeSpan.FromSeconds(2),stoppingToken);continue;}
+                // No command is executing while this loop is running. Repair
+                // any command left `running` by a failed cleanup write so its
+                // scheduled task can run again without a service restart.
+                if(store.Query("SELECT id FROM commands WHERE state='running' LIMIT 1").Count>0||
+                   store.Query("SELECT recording_key FROM media_assets WHERE media_kind='Video' AND state='downloading' AND saved_path IS NULL AND acquired IS NULL LIMIT 1").Count>0||
+                   store.Query("SELECT id FROM backfill_jobs WHERE media_kind='Video' AND state='running' LIMIT 1").Count>0)
+                    store.RecoverOrphanedWork();
                 var now=DateTimeOffset.UtcNow.ToString("O");
                 if(DateTimeOffset.UtcNow>=nextBackfillRecovery)
                 {
@@ -72,7 +78,24 @@ public sealed class Worker(Store store,ProviderProcess providers,IHubContext<Sta
         var now=DateTimeOffset.UtcNow;
         if(!store.TryAcquireLease("providers",owner,TimeSpan.FromMinutes(2)))return;
         using var leaseCancel=CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var lease=Task.Run(async()=> { while(!leaseCancel.IsCancellationRequested) { await Task.Delay(30000,leaseCancel.Token); if(!store.RenewLease("providers",owner,TimeSpan.FromMinutes(2))){leaseCancel.Cancel();return;} } },leaseCancel.Token);
+        var lease=Task.Run(async()=>
+        {
+            try
+            {
+                while(!leaseCancel.IsCancellationRequested)
+                {
+                    await Task.Delay(30000,leaseCancel.Token);
+                    if(!store.RenewLease("providers",owner,TimeSpan.FromMinutes(2)))
+                    {leaseCancel.Cancel();return;}
+                }
+            }
+            catch(OperationCanceledException) when(leaseCancel.IsCancellationRequested) { }
+            catch(Exception e)
+            {
+                logger.LogWarning(e,"Provider lease renewal failed; cancelling command");
+                leaseCancel.Cancel();
+            }
+        },leaseCancel.Token);
         if(store.Execute("UPDATE commands SET state='running',started=$now WHERE id=$id AND state='queued'",("id",id),("now",now.ToString("O")))!=1)
         {
             store.ReleaseLease("providers",owner);leaseCancel.Cancel();try{await lease;}catch(OperationCanceledException){}return;

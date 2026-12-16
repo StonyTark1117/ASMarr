@@ -182,6 +182,28 @@ public sealed class Store
         var now=DateTimeOffset.UtcNow.ToString("O");
         Execute("UPDATE backfill_jobs SET state='interrupted',updated=$now,error='Service restarted during history scan' WHERE media_kind='Video' AND state='running'",("now",now));
     }
+    public (int Commands,int Videos) RecoverOrphanedWork()
+    {
+        // The Worker calls this only between commands. A failed SQLite write
+        // during command cleanup can otherwise leave a durable `running` row
+        // that prevents the scheduler from ever queueing that task again.
+        using var db=Open();using var transaction=db.BeginTransaction();
+        var now=DateTimeOffset.UtcNow.ToString("O");
+        using var command=db.CreateCommand();command.Transaction=transaction;
+        command.CommandText="UPDATE commands SET state='interrupted',finished=$now,error='Command cleanup interrupted; retry is safe' WHERE state='running'";
+        command.Parameters.AddWithValue("$now",now);
+        int commands=command.ExecuteNonQuery();
+        command.CommandText="""
+            UPDATE media_assets SET state=CASE WHEN wanted=1 THEN 'wanted' ELSE 'cancelled' END,
+                retry_after=0,error='Interrupted video transfer recovered'
+            WHERE media_kind='Video' AND state='downloading' AND saved_path IS NULL AND acquired IS NULL
+            """;
+        int videos=command.ExecuteNonQuery();
+        command.CommandText="UPDATE backfill_jobs SET state='interrupted',updated=$now,error='Interrupted history scan recovered' WHERE media_kind='Video' AND state='running'";
+        command.ExecuteNonQuery();
+        transaction.Commit();
+        return (commands,videos);
+    }
     public int ResumeCancelledVideos(int creatorId) => Execute("""
         UPDATE media_assets SET state='wanted',wanted=1,retry_after=0,error=NULL
         WHERE media_kind='Video' AND state='cancelled'

@@ -102,6 +102,15 @@ Assert(store.EnqueueResumableVideoBackfills(TimeSpan.Zero)==0,"disabled video mo
 store.Execute("INSERT INTO assets(key,url,targets,source,creator,title,state) VALUES('legacy-audio','fixture:legacy','[]','soundgasm','First','Legacy audio','complete'),('new-audio','fixture:new','[]','soundgasm','First','New audio','complete')");
 store.Execute("UPDATE media_assets SET state='imported' WHERE recording_key='new-audio' AND media_kind='Audio'");
 store.Execute("INSERT INTO media_assets(recording_key,media_kind,state) VALUES('legacy-audio','Video','imported')");
+var orphan=store.Enqueue("video-queue",new {trigger="test"});
+store.Execute("UPDATE commands SET state='running',started=$now WHERE id=$id",("now",DateTimeOffset.UtcNow.AddHours(-2).ToString("O")),("id",orphan));
+store.Execute("INSERT INTO media_assets(recording_key,media_kind,wanted,state) VALUES('new-audio','Video',1,'downloading')");
+var recovered=store.RecoverOrphanedWork();
+Assert(recovered.Commands==1&&recovered.Videos==1,"orphaned command and uncommitted video transfer recover together");
+Assert(store.Query("SELECT state FROM commands WHERE id=$id",("id",orphan))[0]["state"]!.ToString()=="interrupted","orphaned command no longer blocks its scheduled queue");
+Assert(store.Query("SELECT state,retry_after FROM media_assets WHERE recording_key='new-audio' AND media_kind='Video'")[0]["state"]!.ToString()=="wanted","orphaned video becomes eligible for retry");
+Assert(store.RecoverOrphanedWork()==(0,0),"recovery is idempotent after a successful repair");
+store.Execute("DELETE FROM media_assets WHERE recording_key='new-audio' AND media_kind='Video'");
 var totals=CreatorLibrary.Read(store).Single(row=>row["name"]!.ToString()=="First");
 Assert(Convert.ToInt32(totals["audio_completed"])==2,"creator totals include legacy complete and new imported audio");
 Assert(Convert.ToInt32(totals["video_completed"])==1,"video totals remain independent of audio compatibility states");
