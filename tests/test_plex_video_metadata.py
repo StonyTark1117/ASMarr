@@ -113,10 +113,21 @@ class VideoMetadataTests(unittest.TestCase):
         self.assertEqual({x.get('tag') for x in self.plex.video.findall('Collection')},
                          {'ASMArr Creator: Creator'})
         self.assertEqual(ET.tostring(self.plex.playlists['99']), before)
+        self.assertEqual(syncer.verify(self.db, self.cfg, {}, client=self.plex),
+                         {'status': 'healthy', 'videos': 1, 'playlists': 3, 'problems': []})
         self.plex.writes.clear()
         repeat = syncer.sync(self.db, self.cfg, {}, client=self.plex)
         self.assertEqual(repeat['status'], 'healthy', repeat)
         self.assertEqual((repeat['created'], repeat['updated'], repeat['metadataUpdated']), (0, 0, 0))
+        self.assertEqual(self.plex.writes, [])
+
+    def test_verifier_reports_missing_metadata_and_playlists_without_writes(self):
+        before = self.db.total_changes
+        report = syncer.verify(self.db, self.cfg, {}, client=self.plex)
+        self.assertEqual(report['status'], 'degraded')
+        self.assertIn('video_metadata_out_of_sync:1', report['problems'])
+        self.assertIn('missing_playlist:creator:Creator', report['problems'])
+        self.assertEqual(self.db.total_changes, before)
         self.assertEqual(self.plex.writes, [])
 
     def test_preview_and_user_summary_are_preserved(self):
@@ -129,6 +140,14 @@ class VideoMetadataTests(unittest.TestCase):
         result = syncer.sync(self.db, self.cfg, {}, client=self.plex)
         self.assertEqual(result['status'], 'healthy', result)
         self.assertEqual(self.plex.video.get('summary'), 'My description')
+
+    def test_unlocked_plex_guess_is_replaced_with_source_metadata(self):
+        self.plex.video.set('summary', 'Plex guessed description')
+        self.plex.video.set('originallyAvailableAt', '2023-12-31')
+        result = syncer.sync(self.db, self.cfg, {}, client=self.plex)
+        self.assertEqual(result['status'], 'healthy', result)
+        self.assertIn('Quiet bedtime session', self.plex.video.get('summary'))
+        self.assertEqual(self.plex.video.get('originallyAvailableAt'), '2024-01-01')
 
     def test_unindexed_video_waits_for_next_run(self):
         self.plex.video.find('.//Part').set('file', '/video/not-yet.mp4')

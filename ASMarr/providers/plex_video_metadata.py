@@ -157,11 +157,11 @@ def sync(db, cfg, secrets, *, dry_run=False, client=None):
                 params['collection.locked'] = int(_field_locked(video, 'collection'))
             old_summary = video.get('summary') or ''
             if old_summary != summary and (old_summary.startswith(SUMMARY_MARKER)
-                                           or not old_summary and not _field_locked(video, 'summary')):
+                                           or not _field_locked(video, 'summary')):
                 params['summary.value'] = summary
                 params['summary.locked'] = 1
             old_date = video.get('originallyAvailableAt') or ''
-            if date and old_date != date and not old_date and not _field_locked(video, 'originallyAvailableAt'):
+            if date and old_date != date and not _field_locked(video, 'originallyAvailableAt'):
                 params['originallyAvailableAt.value'] = date
                 params['originallyAvailableAt.locked'] = 1
             if len(params) > 2:
@@ -250,4 +250,64 @@ def sync(db, cfg, secrets, *, dry_run=False, client=None):
     if not dry_run:
         with db:
             _meta_set(db, 'video_playlist_status', report)
+    return report
+
+
+def verify(db, cfg, secrets, *, client=None):
+    """Read-only evidence for imported video metadata and playlist membership."""
+    section_id = ((cfg.get('plex') or {}).get('video') or {}).get('section_id')
+    if section_id is None:
+        return {'status': 'disabled'}
+    section = str(section_id)
+    report = {'status': 'healthy', 'videos': 0, 'playlists': 0, 'problems': []}
+    try:
+        client = client or Client(cfg, secrets)
+        preview = sync(db, cfg, secrets, dry_run=True, client=client)
+        if preview['status'] == 'failed':
+            raise PlaylistError(preview['error'])
+        report['videos'] = preview['videos']
+        if preview['pending']:
+            report['problems'].append('unindexed_videos:' + str(preview['pending']))
+        if preview['metadataUpdated']:
+            report['problems'].append('video_metadata_out_of_sync:' + str(preview['metadataUpdated']))
+        catalog = all_items(client, '/library/sections/' + section + '/all', 'Video', type=1)
+        videos = _details(client, [item.get('ratingKey') for item in catalog], section)
+        by_path = {part.get('file'): video for video in videos for part in video.findall('.//Part')
+                   if part.get('file')}
+        members = {}
+        rows = db.execute('''SELECT m.saved_path,a.creator,a.title FROM media_assets m
+                            JOIN assets a ON a.key=m.recording_key
+                            WHERE m.media_kind='Video' AND m.state='imported'
+                                  AND m.saved_path IS NOT NULL''').fetchall()
+        for row in rows:
+            video = by_path.get(row['saved_path'])
+            if video is None:
+                continue
+            key = video.get('ratingKey')
+            members.setdefault('creator:' + row['creator'], set()).add(key)
+            for theme in classify(row['title'] or ''):
+                members.setdefault('theme:' + theme, set()).add(key)
+        registry = _meta_get(db, 'managed_video_playlists', {})
+        for name, wanted in sorted(members.items()):
+            record = registry.get(name, {})
+            key = record.get('id')
+            if not key:
+                report['problems'].append('missing_playlist:' + name)
+                continue
+            detail = client.call('GET', '/playlists/' + key).find('Playlist')
+            tag = (CREATOR_TAG + name[8:] if name.startswith('creator:')
+                   else THEME_TAG + CATEGORIES[name[6:]][0])
+            if (detail is None or detail.get('guid') != record.get('guid')
+                    or detail.get('smart') != '1'
+                    or not _playlist_filter(detail.get('content'), section, tag)):
+                report['problems'].append('invalid_playlist:' + name)
+                continue
+            actual = all_items(client, '/playlists/' + key + '/items', 'Video')
+            if {item.get('ratingKey') for item in actual} != wanted:
+                report['problems'].append('playlist_membership_mismatch:' + name)
+            report['playlists'] += 1
+    except (PlaylistError, KeyError, ValueError, TypeError) as error:
+        report['problems'].append(str(error) if isinstance(error, PlaylistError) else type(error).__name__)
+    if report['problems']:
+        report['status'] = 'degraded'
     return report

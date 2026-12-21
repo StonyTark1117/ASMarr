@@ -122,6 +122,7 @@ public sealed class Worker(Store store,ProviderProcess providers,IHubContext<Sta
                 "playlists-verify" => await providers.Run("playlists-verify",new {},timeout.Token),
                 "plex" => shadow ? new {status="shadow",message="Plex writes disabled"} : (object)await providers.Run("plex",new {},timeout.Token),
                 "plex-video-verify" => await providers.Run("plex-video-verify",new {},timeout.Token),
+                "plex-video-metadata-verify" => await providers.Run("plex-video-metadata-verify",new {},timeout.Token),
                 "plex-video" => shadow ? new {status="shadow",message="Plex video writes disabled"} : (object)await providers.Run("plex-video",new {},timeout.Token),
                 "playlists" => await providers.Run("playlists",new {preview=shadow},timeout.Token),
                 "queue" => shadow ? new {status="shadow",message="Acquisitions disabled"} : (object)await providers.Run("process-queue",new {},timeout.Token),

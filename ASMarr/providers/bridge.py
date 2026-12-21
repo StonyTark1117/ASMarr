@@ -1372,6 +1372,9 @@ def dispatch(operation,args):
                         else 'plex_video_library_unreachable')
                 return {'valid':False,'error':reason}
         if operation=='plex-video-verify': return video_media.plex_library_validation(cfg,secrets)
+        if operation=='plex-video-metadata-verify':
+            video_media.plex_library_validation(cfg,secrets)
+            return plex_video_metadata.verify(db,cfg,secrets)
         if operation=='plex-verify':
             client=plex_playlists.Client(cfg,secrets)
             rows=plex_playlists.all_items(client,'/library/sections/'+str(cfg['plex']['section_id'])+'/all','Track',type=10)

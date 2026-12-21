@@ -59,6 +59,8 @@ Genre tags, source descriptions and links, and publication dates to imported vid
 creates smart video playlists for creators and themes with matching videos.
 Existing user descriptions and unrelated tags are preserved. Plex may take a
 scan cycle to index a new import before ASMArr can add its metadata.
+Run the read-only `plex-video-metadata-verify` command to check imported video
+metadata and playlist membership after a sync.
 
 ## First login and recovery
 
