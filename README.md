@@ -54,6 +54,12 @@ Set the video path in **Settings → video root** and bind it to a dedicated Ple
 Audio/video roots must not overlap. Default video limits are one transfer at a
 time and a 20 GiB free-space reserve.
 
+The scheduled Plex video task also adds ASMArr creator and theme Genre tags,
+source descriptions and links, and publication dates to imported videos. It
+creates smart video playlists for creators and themes with matching videos.
+Existing user descriptions and unrelated tags are preserved. Plex may take a
+scan cycle to index a new import before ASMArr can add its metadata.
+
 ## First login and recovery
 
 There is no shared default password. First startup generates a unique password.

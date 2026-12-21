@@ -24,6 +24,7 @@ import requests
 import yaml
 import scraper as core
 import plex_playlists
+import plex_video_metadata
 import video_media
 import acquisition_profiles
 import source_configuration
@@ -1351,7 +1352,11 @@ def dispatch(operation,args):
             if status=='indexed':
                 with db:db.execute("UPDATE backfill_jobs SET plex_indexed=imported,updated=? WHERE media_kind='Audio'",(time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),))
             return {'status':status}
-        if operation=='plex-video': production(db); return video_media.plex_refresh(db,cfg,secrets)
+        if operation=='plex-video':
+            production(db)
+            refresh=video_media.plex_refresh(db,cfg,secrets)
+            metadata=plex_video_metadata.sync(db,cfg,secrets)
+            return dict(refresh, status='degraded' if metadata['status']=='failed' else refresh['status'], metadata=metadata)
         if operation=='plex-video-validate-binding':
             # Validate the proposed section against the effective configuration
             # before the host persists it. This prevents a Movies, TV, Music,

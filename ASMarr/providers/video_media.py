@@ -531,6 +531,12 @@ def import_video(db, cfg, key, source, candidate, audio_importer=None, artwork=N
             raise
     now = int(time.time())
     info['asmarr_file'] = {'sha256': expected, 'size': destination.stat().st_size}
+    source_info = candidate.get('source_metadata') or {}
+    info['asmarr_source'] = {
+        'description': str(source_info.get('description') or '')[:8000],
+        'published': int(candidate.get('published') or asset['published'] or 0),
+        'url': candidate.get('normalized_url') or candidate.get('url') or asset['url'],
+    }
     with db:
         db.execute("""UPDATE media_assets SET state='imported',wanted=1,saved_path=?,acquired=?,error=NULL,retry_after=0,details=?
                     WHERE recording_key=? AND media_kind='Video'""",
@@ -744,7 +750,8 @@ def download_video(db, cfg, key, candidate, audio_importer=None):
             raise ValueError('youtube_hd_formats_unavailable')
         # Flat channel listings often omit publication dates. Use validated
         # metadata for video naming without rewriting any existing audio record.
-        candidate = dict(candidate, published=youtube_source.published(info))
+        candidate = dict(candidate, published=youtube_source.published(info),
+                         source_metadata={'description': info.get('description') or ''})
         metadata_path = Path(work) / 'source.json'
         metadata_path.write_text(json.dumps(info)); metadata_path.chmod(0o600)
         output = Path(work) / 'video.%(ext)s'
@@ -931,7 +938,8 @@ def plex_library_validation(cfg, secrets):
         raise ValueError('plex_video_library_unreachable')
     agent = section.get('agent', '')
     scanner = section.get('scanner', '')
-    if section.get('type') != 'movie' or (agent != 'com.plexapp.agents.none' and 'video' not in scanner.casefold()):
+    if section.get('type') != 'movie' or (agent not in {'com.plexapp.agents.none', 'tv.plex.agents.none'}
+                                         and 'video' not in scanner.casefold()):
         raise ValueError('plex_video_library_must_be_other_videos')
     # Plex includes library roots on each Directory returned by the section
     # inventory. Some versions omit them from /library/sections/{id}, whose
