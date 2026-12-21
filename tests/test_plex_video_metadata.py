@@ -137,6 +137,17 @@ class VideoMetadataTests(unittest.TestCase):
         self.assertEqual((result['pending'], result['created']), (1, 0))
         self.assertEqual(self.plex.writes, [])
 
+    def test_reddit_post_description_and_page_link_are_used(self):
+        self.db.execute('UPDATE media_assets SET details=?,source_url=? WHERE recording_key=?',
+                        ('{}', 'https://v.redd.it/media', 'one'))
+        self.db.execute('INSERT INTO video_candidates(recording_key,details) VALUES(?,?)',
+                        ('one', json.dumps({'description': 'Soft rain with no talking',
+                                            'source_page_url': 'https://www.reddit.com/r/asmr/comments/example'})))
+        result = syncer.sync(self.db, self.cfg, {}, client=self.plex)
+        self.assertEqual(result['status'], 'healthy', result)
+        self.assertIn('Soft rain with no talking', self.plex.video.get('summary'))
+        self.assertIn('https://www.reddit.com/r/asmr/comments/example', self.plex.video.get('summary'))
+
     def test_current_plex_personal_media_agent_is_accepted(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

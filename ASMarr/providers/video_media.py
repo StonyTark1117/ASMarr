@@ -411,7 +411,11 @@ def backfill(db, cfg, secrets, args, core):
                                 key = _recording(db, core, 'reddit:' + post['id'], 'reddit:' + source,
                                                  creator['name'], post.get('title', ''), normalized,
                                                  int(post.get('created_utc', 0)))
-                                _, added = add_candidate(db, key, provider, normalized, post=post)
+                                _, added = add_candidate(
+                                    db, key, provider, normalized, post=post,
+                                    details={'description': post.get('selftext') or '',
+                                             'source_page_url': 'https://www.reddit.com' + post['permalink']
+                                             if str(post.get('permalink') or '').startswith('/') else ''})
                                 eligible += int(added); total += 1
                         next_cursor = ({'phase': phase, position_key: source_index,
                                         'page': 0, 'after': after} if after else

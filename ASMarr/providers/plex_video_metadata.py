@@ -29,9 +29,9 @@ def _source(row):
         candidate = json.loads(row['candidate_details'] or '{}')
     except (ValueError, TypeError):
         candidate = {}
-    description = source.get('description') or candidate.get('description') or ''
+    description = source.get('description') or candidate.get('description') or row['title'] or ''
     published = int(source.get('published') or row['published'] or 0)
-    url = source.get('url') or row['source_url'] or row['url'] or ''
+    url = candidate.get('source_page_url') or source.get('url') or row['source_url'] or row['url'] or ''
     parsed = urlsplit(url)
     # Do not publish private indexer, signed CDN, or local links into Plex.
     if parsed.scheme != 'https' or parsed.hostname not in {
