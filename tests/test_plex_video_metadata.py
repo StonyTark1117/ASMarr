@@ -43,14 +43,16 @@ class Plex:
         if path == '/library/sections/9/all':
             if method == 'GET':
                 return container([self.video])
-            old = {x.get('tag') for x in self.video.findall('Genre')}
-            removed = {unquote(x) for x in params.get('genre[].tag.tag-', '').split(',')}
-            added = {value for name, value in params.items() if name.startswith('genre[') and name.endswith('].tag.tag')}
-            if 'genre.locked' in params:
-                for tag in self.video.findall('Genre'):
-                    self.video.remove(tag)
-                for tag in sorted((old - removed) | added):
-                    ET.SubElement(self.video, 'Genre', tag=tag)
+            for field in ('genre', 'collection'):
+                old = {x.get('tag') for x in self.video.findall(field.title())}
+                removed = {unquote(x) for x in params.get(field + '[].tag.tag-', '').split(',')}
+                added = {value for name, value in params.items()
+                         if name.startswith(field + '[') and name.endswith('].tag.tag')}
+                if field + '.locked' in params:
+                    for tag in self.video.findall(field.title()):
+                        self.video.remove(tag)
+                    for tag in sorted((old - removed) | added):
+                        ET.SubElement(self.video, field.title(), tag=tag)
             for name in ('summary', 'originallyAvailableAt'):
                 if name + '.value' in params:
                     self.video.set(name, params[name + '.value'])
@@ -73,8 +75,9 @@ class Plex:
                 playlist.set('content', 'library://x/directory/' + quote(params['uri'].split('/com.plexapp.plugins.library')[1], safe=''))
                 return container([])
             query = parse_qs(unquote(playlist.get('content')).split('?', 1)[1])
-            tags = {tag.get('tag') for tag in self.video.findall('Genre')}
-            return container([self.video] if query['genre'][0] in tags else [])
+            field = 'collection' if 'collection' in query else 'genre'
+            tags = {tag.get('tag') for tag in self.video.findall(field.title())}
+            return container([self.video] if query[field][0] in tags else [])
         if method == 'PUT':
             playlist.attrib.update(params)
         return container([playlist])
@@ -106,8 +109,9 @@ class VideoMetadataTests(unittest.TestCase):
         self.assertIn('Quiet bedtime session', self.plex.video.get('summary'))
         self.assertIn('https://www.youtube.com/watch?v=abcdefghijk', self.plex.video.get('summary'))
         tags = {x.get('tag') for x in self.plex.video.findall('Genre')}
-        self.assertEqual(tags, {'Personal favorite', 'ASMArr Creator: Creator',
-                                'ASMArr Theme: Sleep', 'ASMArr Theme: Whispering'})
+        self.assertEqual(tags, {'Personal favorite', 'ASMArr Theme: Sleep', 'ASMArr Theme: Whispering'})
+        self.assertEqual({x.get('tag') for x in self.plex.video.findall('Collection')},
+                         {'ASMArr Creator: Creator'})
         self.assertEqual(ET.tostring(self.plex.playlists['99']), before)
         self.plex.writes.clear()
         repeat = syncer.sync(self.db, self.cfg, {}, client=self.plex)

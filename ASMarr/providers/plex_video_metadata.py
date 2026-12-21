@@ -51,11 +51,14 @@ def _summary(row, description, url):
 
 
 def _managed_tags(video, row):
-    current = {x.get('tag') for x in video.findall('Genre') if x.get('tag')}
+    genres = {x.get('tag') for x in video.findall('Genre') if x.get('tag')}
+    collections = {x.get('tag') for x in video.findall('Collection') if x.get('tag')}
     themes = set(classify(' '.join((row['title'] or '',))))
-    desired = {CREATOR_TAG + row['creator']} | {THEME_TAG + CATEGORIES[key][0] for key in themes}
-    managed = {tag for tag in current if tag.startswith((CREATOR_TAG, THEME_TAG))}
-    return current, (current - managed) | desired, themes
+    wanted_genres = (genres - {tag for tag in genres if tag.startswith(THEME_TAG)}) | {
+        THEME_TAG + CATEGORIES[key][0] for key in themes}
+    wanted_collections = (collections - {tag for tag in collections if tag.startswith(CREATOR_TAG)}) | {
+        CREATOR_TAG + row['creator']}
+    return genres, wanted_genres, collections, wanted_collections, themes
 
 
 def _details(client, keys, section):
@@ -77,8 +80,9 @@ def _playlist_filter(content, section, tag):
     path = '/library/sections/' + section + '/all?'
     if path not in (content or ''):
         return False
+    field = 'collection' if tag.startswith(CREATOR_TAG) else 'genre'
     return parse_qs(content.split(path, 1)[1]) == {
-        'type': ['1'], 'genre': [tag], 'sort': ['addedAt:desc']}
+        'type': ['1'], field: [tag], 'sort': ['addedAt:desc']}
 
 
 def _meta_get(db, key, default):
@@ -132,18 +136,25 @@ def sync(db, cfg, secrets, *, dry_run=False, client=None):
                 continue
             report['videos'] += 1
             key = video.get('ratingKey')
-            current, tags, themes = _managed_tags(video, row)
+            genres, wanted_genres, collections, wanted_collections, themes = _managed_tags(video, row)
             description, published, url = _source(row)
             summary = _summary(row, description, url)
             date = dt.datetime.fromtimestamp(published, dt.timezone.utc).date().isoformat() if published else ''
             params = {'type': 1, 'id': key}
-            if current != tags:
-                removed = current - tags
+            if genres != wanted_genres:
+                removed = genres - wanted_genres
                 if removed:
                     params['genre[].tag.tag-'] = ','.join(quote(tag, safe='') for tag in sorted(removed))
-                for index, tag in enumerate(sorted(tags - (current - removed))):
+                for index, tag in enumerate(sorted(wanted_genres - (genres - removed))):
                     params[f'genre[{index}].tag.tag'] = tag
                 params['genre.locked'] = int(_field_locked(video, 'genre'))
+            if collections != wanted_collections:
+                removed = collections - wanted_collections
+                if removed:
+                    params['collection[].tag.tag-'] = ','.join(quote(tag, safe='') for tag in sorted(removed))
+                for index, tag in enumerate(sorted(wanted_collections - (collections - removed))):
+                    params[f'collection[{index}].tag.tag'] = tag
+                params['collection.locked'] = int(_field_locked(video, 'collection'))
             old_summary = video.get('summary') or ''
             if old_summary != summary and (old_summary.startswith(SUMMARY_MARKER)
                                            or not old_summary and not _field_locked(video, 'summary')):
@@ -158,7 +169,8 @@ def sync(db, cfg, secrets, *, dry_run=False, client=None):
                 if not dry_run:
                     client.call('PUT', '/library/sections/' + section + '/all', **params)
                 expected[key] = {
-                    'tags': {tag for tag in tags if tag.startswith((CREATOR_TAG, THEME_TAG))},
+                    'genres': {tag for tag in wanted_genres if tag.startswith(THEME_TAG)},
+                    'collections': {tag for tag in wanted_collections if tag.startswith(CREATOR_TAG)},
                     'summary': params.get('summary.value'),
                     'date': params.get('originallyAvailableAt.value'),
                 }
@@ -172,10 +184,11 @@ def sync(db, cfg, secrets, *, dry_run=False, client=None):
         if dry_run:
             return report
         for video in _details(client, list(expected), section):
-            actual = {x.get('tag') for x in video.findall('Genre') if x.get('tag')}
+            actual_genres = {x.get('tag') for x in video.findall('Genre') if x.get('tag')}
+            actual_collections = {x.get('tag') for x in video.findall('Collection') if x.get('tag')}
             wanted = expected[video.get('ratingKey')]
-            if not wanted['tags'] <= actual:
-                raise PlaylistError('plex_video_genre_verification_failed')
+            if not wanted['genres'] <= actual_genres or not wanted['collections'] <= actual_collections:
+                raise PlaylistError('plex_video_tag_verification_failed')
             if wanted['summary'] is not None and video.get('summary') != wanted['summary']:
                 raise PlaylistError('plex_video_summary_verification_failed')
             if wanted['date'] is not None and video.get('originallyAvailableAt') != wanted['date']:
@@ -189,8 +202,9 @@ def sync(db, cfg, secrets, *, dry_run=False, client=None):
             title = ('ASMR Creator — ' + name[8:] if name.startswith('creator:')
                      else 'ASMR — ' + CATEGORIES[name[6:]][0] + ' (Video)')
             marker = 'Managed by ASMArr; video section=' + section + '; group=' + name + '.'
+            field = 'collection' if name.startswith('creator:') else 'genre'
             uri = 'server://' + machine + '/com.plexapp.plugins.library/library/sections/' + section + '/all?' + urlencode(
-                {'type': 1, 'genre': item['tag'], 'sort': 'addedAt:desc'})
+                {'type': 1, field: item['tag'], 'sort': 'addedAt:desc'})
             record = registry.get(name, {})
             matches = [p for p in playlists if p.get('summary') == marker or
                        (p.get('ratingKey') == record.get('id') and p.get('guid') == record.get('guid'))]
