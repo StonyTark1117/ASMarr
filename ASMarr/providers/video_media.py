@@ -857,7 +857,7 @@ def process_queue(db, cfg, audio_importer=None):
         FROM media_assets m JOIN assets a ON a.key=m.recording_key JOIN creators c ON c.name=a.creator
         WHERE m.media_kind='Video' AND m.wanted=1 AND c.monitor_video=1
           AND m.state IN ('wanted','failed') AND m.retry_after<=?
-        ORDER BY COALESCE(a.published,0) DESC""", (int(time.time()),)).fetchall()
+        ORDER BY COALESCE(a.published,0) DESC,c.id,a.key""", (int(time.time()),)).fetchall()
     rows = _fair_creator_batch(db, rows, concurrency, 'video_queue_last_creator')
     results = []
     prepared = []
